@@ -3,9 +3,9 @@
 
 use super::icons::Icons;
 use super::list::can_close;
-use super::paint::{Curve, area, cross, text_in};
+use super::paint::{Curve, area, cross, segments, text_in};
 use super::theme::{Palette, palette, regular, semibold};
-use crate::model::{Culprit, HISTORY, INTERVAL, Item, Model, Resource, Series};
+use crate::model::{Culprit, HISTORY, Item, Model, Resource, Series};
 use crate::sys::host::Pressure;
 use crate::sys::kill::Method;
 use crate::sys::machine::Machine;
@@ -109,7 +109,13 @@ impl Timeline {
         }
         let hovered = response.hover_pos().and_then(|p| under(p.x));
 
-        show_times(ui.painter(), plot, pinned.map(|i| last - i), &colors);
+        show_times(
+            ui.painter(),
+            plot,
+            model.interval,
+            pinned.map(|i| last - i),
+            &colors,
+        );
         for lane in &lanes {
             show_lane(ui, lane, model, main.left() + MARGIN, &colors);
         }
@@ -162,7 +168,7 @@ impl Timeline {
         self.listed = Some(moment.id);
 
         let when = match pinned {
-            Some(index) => ago((last - index) * INTERVAL),
+            Some(index) => ago((last - index) * model.interval),
             None => tr("Right now", "En ce moment").to_owned(),
         };
         let p = ui.painter();
@@ -251,39 +257,10 @@ impl Timeline {
     }
 
     fn show_tabs(&mut self, ui: &mut Ui, rect: Rect, colors: &Palette) {
-        ui.painter().rect_filled(rect, 9.0, colors.raised);
-        let width = (rect.width() - 6.0) / Resource::ALL.len() as f32;
-        for (index, resource) in Resource::ALL.into_iter().enumerate() {
-            let left = rect.left() + 3.0 + index as f32 * width;
-            let tab = Rect::from_min_size(
-                pos2(left, rect.top() + 3.0),
-                vec2(width, rect.height() - 6.0),
-            );
-            let active = resource == self.resource;
-            let name = name(resource);
-            let response = ui
-                .interact(tab, ui.scope_id().with(("tab", index)), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            response.widget_info(|| WidgetInfo::selected(Role::Button, true, active, name));
-            let p = ui.painter();
-            if active {
-                p.rect_filled(tab, 7.0, colors.free);
-            }
-            let ink = if active || response.hovered() {
-                colors.ink
-            } else {
-                colors.ink_2
-            };
-            p.text(
-                tab.center(),
-                Align2::CENTER_CENTER,
-                name,
-                regular(12.0),
-                ink,
-            );
-            if response.clicked() {
-                self.resource = resource;
-            }
+        let names = Resource::ALL.map(name);
+        let active = Some(self.resource as usize);
+        if let Some(index) = segments(ui, rect, "tab", &names, active, colors) {
+            self.resource = Resource::ALL[index];
         }
     }
 }
@@ -460,20 +437,20 @@ fn lanes<'a>(plot: Rect, model: &'a Model, machine: &Machine, colors: &Palette) 
 }
 
 /// Vertical grid with its times, and the chosen moment on top.
-fn show_times(p: &Painter, plot: Rect, pinned: Option<usize>, colors: &Palette) {
-    let seconds = HISTORY * INTERVAL;
+fn show_times(p: &Painter, plot: Rect, interval: usize, pinned: Option<usize>, colors: &Palette) {
+    let seconds = HISTORY * interval;
     // The curves span one interval less than the period they cover.
     let step = plot.width() / (HISTORY - 1) as f32;
     let x_of = |back: f32| (plot.right() - back * step).max(plot.left());
     let y = plot.top() - 23.0;
     let chosen = pinned.map(|back| x_of(back as f32));
-    for time in (0..=seconds).step_by(10) {
-        let x = x_of(time as f32 / INTERVAL as f32);
+    for time in (0..=seconds).step_by(seconds / 12) {
+        let x = x_of(time as f32 / interval as f32);
         let line = Stroke::new(1.0, colors.line.gamma_multiply(0.8));
         p.vline(x, plot.y_range(), line);
         // The labels at both ends are not centered: they reach further in.
         let reach = if time % seconds == 0 { 112.0 } else { 72.0 };
-        if time % 30 != 0 || chosen.is_some_and(|c| (c - x).abs() < reach) {
+        if time % (seconds / 4) != 0 || chosen.is_some_and(|c| (c - x).abs() < reach) {
             continue;
         }
         let (align, text) = match time {
@@ -491,7 +468,7 @@ fn show_times(p: &Painter, plot: Rect, pinned: Option<usize>, colors: &Palette) 
         p.text(
             pill.center(),
             Align2::CENTER_CENTER,
-            short_time(back * INTERVAL),
+            short_time(back * interval),
             semibold(12.0),
             colors.on_amber,
         );
@@ -504,6 +481,14 @@ fn short_time(seconds: usize) -> String {
         (0, s) => format!("−{s} s"),
         (m, 0) => format!("−{m} min"),
         (m, s) => format!("−{m} min {s:02}"),
+    }
+}
+
+/// The glow of an old green screen.
+fn glow(p: &Painter, points: &[Pos2], color: Color32) {
+    for (width, strength) in [(7.0, 0.07), (4.0, 0.14)] {
+        let stroke = Stroke::new(width, color.gamma_multiply(strength));
+        p.line(points.to_vec(), stroke);
     }
 }
 
@@ -521,11 +506,7 @@ fn show_lane(ui: &mut Ui, lane: &Lane, model: &Model, left: f32, colors: &Palett
     p.hline(left..=rect.right(), rect.bottom(), floor);
 
     if let Some(curve) = &lane.curve {
-        // The glow of an old green screen.
-        for (width, strength) in [(7.0, 0.07), (4.0, 0.14)] {
-            let glow = Stroke::new(width, curve.color.gamma_multiply(strength));
-            p.line(curve.points(rect), glow);
-        }
+        glow(p, &curve.points(rect), curve.color);
         area(p, rect, curve);
         if curve.max != 1.0 {
             // These two scales adapt: say what the top stands for.
@@ -561,12 +542,13 @@ fn show_lane(ui: &mut Ui, lane: &Lane, model: &Model, left: f32, colors: &Palett
         .on_hover_text(&lane.about);
 }
 
-/// From the bottom up, in the same colors as on the Processes page.
+/// From the bottom up, in fading shades of the green of the other curves.
 fn layers(colors: &Palette) -> [(&'static str, Color32); 3] {
+    let shade = |strength| colors.surface.lerp_to_gamma(colors.phosphor, strength);
     [
-        (tr("Apps", "Apps"), colors.blue),
-        (tr("System", "Système"), colors.orange),
-        (tr("Compressed", "Compressé"), colors.aqua),
+        (tr("Apps", "Apps"), shade(0.68)),
+        (tr("System", "Système"), shade(0.44)),
+        (tr("Compressed", "Compressé"), shade(0.25)),
     ]
 }
 
@@ -583,18 +565,23 @@ fn show_layers(p: &Painter, rect: Rect, model: &Model, colors: &Palette) {
         let mut mesh = Mesh::default();
         let mut edge: Vec<Pos2> = Vec::with_capacity(count);
         for (index, moment) in model.moments.iter().enumerate() {
-            mesh.colored_vertex(at(index, base[index]), color.gamma_multiply(0.8));
+            mesh.colored_vertex(at(index, base[index]), color);
             base[index] += moment.memory[layer];
             edge.push(at(index, base[index]));
-            mesh.colored_vertex(edge[index], color.gamma_multiply(0.8));
+            mesh.colored_vertex(edge[index], color);
         }
         for i in 0..count as u32 - 1 {
             mesh.add_triangle(2 * i, 2 * i + 1, 2 * i + 2);
             mesh.add_triangle(2 * i + 1, 2 * i + 2, 2 * i + 3);
         }
         p.add(Shape::mesh(mesh));
-        // A gap in the color of the page keeps the layers apart.
-        p.line(edge, Stroke::new(2.0, colors.surface));
+        if layer < 2 {
+            // A gap in the color of the page keeps the layers apart.
+            p.line(edge, Stroke::new(2.0, colors.surface));
+        } else {
+            glow(p, &edge, colors.phosphor);
+            p.line(edge, Stroke::new(1.75, colors.phosphor));
+        }
     }
 }
 

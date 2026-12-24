@@ -1,7 +1,9 @@
 //! Small drawing helpers shared by the views.
 
+use super::theme::{Palette, regular};
 use eframe::egui::{
-    self, Align2, Color32, FontId, Painter, Pos2, Rect, Response, Shape, Stroke, Ui,
+    self, Align2, Color32, CursorIcon, FontId, Painter, Pos2, Rect, Response, Role, Sense, Shape,
+    Stroke, Ui, WidgetInfo,
     epaint::text::{LayoutJob, TextWrapping},
     pos2, vec2,
 };
@@ -83,6 +85,52 @@ pub fn area(p: &Painter, rect: Rect, curve: &Curve) {
     }
     p.add(Shape::mesh(mesh));
     p.line(points, Stroke::new(1.75, curve.color));
+}
+
+/// One choice among a few, side by side. Returns the one that was clicked.
+pub fn segments(
+    ui: &mut Ui,
+    rect: Rect,
+    id: &str,
+    names: &[&str],
+    active: Option<usize>,
+    colors: &Palette,
+) -> Option<usize> {
+    ui.painter().rect_filled(rect, 9.0, colors.raised);
+    let size = vec2(
+        (rect.width() - 6.0) / names.len() as f32,
+        rect.height() - 6.0,
+    );
+    let mut clicked = None;
+    for (index, name) in names.iter().enumerate() {
+        let left = rect.left() + 3.0 + index as f32 * size.x;
+        let tab = Rect::from_min_size(pos2(left, rect.top() + 3.0), size);
+        let active = active == Some(index);
+        let response = ui
+            .interact(tab, ui.scope_id().with((id, index)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        response.widget_info(|| WidgetInfo::selected(Role::Button, true, active, *name));
+        let p = ui.painter();
+        if active {
+            p.rect_filled(tab, 7.0, colors.free);
+        }
+        let ink = if active || response.hovered() {
+            colors.ink
+        } else {
+            colors.ink_2
+        };
+        p.text(
+            tab.center(),
+            Align2::CENTER_CENTER,
+            name,
+            regular(12.0),
+            ink,
+        );
+        if response.clicked() {
+            clicked = Some(index);
+        }
+    }
+    clicked
 }
 
 /// Text button with an optional emphasis color.

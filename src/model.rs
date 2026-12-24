@@ -6,13 +6,14 @@ use crate::sys::{Sample, apps};
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 
-/// Seconds between two samples. Apple's graphics driver holds a few hundred
+/// Usual number of seconds between two samples. Apple's graphics driver holds a few hundred
 /// megabytes for about a second after each redraw, so refreshing faster would
 /// keep iProcess itself near the top of its own list.
 pub const INTERVAL: usize = 2;
 
-/// Samples kept per curve: two minutes, so that a spike is easy to see.
-pub const HISTORY: usize = 120 / INTERVAL;
+/// Samples kept per curve: two minutes at the usual pace, so that a spike is
+/// easy to see.
+pub const HISTORY: usize = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -138,22 +139,40 @@ pub struct Model {
     pub disk: Series,
     pub network: Series,
     pub history: History,
+    /// Seconds between two values of the curves.
+    pub interval: usize,
+    /// The interval to use from the next sample on.
+    pub wanted_interval: usize,
 }
 
 impl Model {
     pub fn update(&mut self, sample: Sample, running: &HashMap<i32, String>) {
         self.groups = group(&sample.processes, running);
+        let last_id = self.moments.back().map(|m| m.id);
         self.largest = self
             .groups
             .iter()
             .map(|g| g.total.memory)
             .max()
             .unwrap_or(0);
+        if self.interval != self.wanted_interval {
+            // Values of two different paces cannot share one time axis.
+            self.interval = self.wanted_interval;
+            for series in [
+                &mut self.cpu,
+                &mut self.gpu,
+                &mut self.disk,
+                &mut self.network,
+            ] {
+                series.clear();
+            }
+            self.moments.clear();
+        }
         push(&mut self.cpu, sample.cpu());
         push(&mut self.gpu, sample.gpu.unwrap_or(0.0));
         let memory = &sample.memory;
         let moment = Moment {
-            id: self.moments.back().map_or(0, |m| m.id + 1),
+            id: last_id.map_or(0, |id| id + 1),
             memory: [memory.apps, memory.system, memory.compressed].map(|part| part as f32),
             top: Resource::ALL.map(|resource| culprits(&self.groups, resource)),
         };

@@ -26,6 +26,9 @@ The interface is in English, or in French when macOS is.
 - **Closes things safely.** Click ✕ to quit, right-click to force. A process is
   identified by PID *and* start time, so a reused PID is never hit by mistake.
 
+Appearance, first page, refresh rate, staying on top and confirmations are in
+Settings.
+
 It needs no password, installs no helper and sends nothing over the network.
 
 ## Build
@@ -71,6 +74,7 @@ You need macOS 14 or later and [Rust](https://rustup.rs).
 | --- | --- |
 | `src/sys/` | Everything that talks to macOS |
 | `src/history.rs` | Downloads and SSD writes, day by day |
+| `src/storage.rs` | Where the history and the settings are kept |
 | `src/model.rs` | Grouping, history, sorting |
 | `src/ui/` | The window, built with [egui](https://github.com/emilk/egui) |
 

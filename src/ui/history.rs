@@ -1,7 +1,7 @@
 //! History page: what each app downloaded and wrote to the SSD.
 
 use super::icons::Icons;
-use super::paint::{chevron, right_text, text_in};
+use super::paint::{chevron, right_text, segments, text_in};
 use super::theme::{Palette, palette, regular, semibold};
 use crate::history::{DAYS, Summary, Usage, since_start, today};
 use crate::model::Model;
@@ -158,37 +158,12 @@ impl Usages {
             (Some(DAYS), tr("30 days", "30 jours")),
             (None, tr("Since startup", "Depuis l’allumage")),
         ];
+        let names = choices.map(|(_, name)| name);
+        let active = choices.iter().position(|(days, _)| *days == self.days);
         let tabs = Rect::from_min_size(inner.min, vec2(410.0, 30.0));
-        ui.painter().rect_filled(tabs, 9.0, colors.raised);
-        let width = (tabs.width() - 6.0) / choices.len() as f32;
-        for (index, (days, name)) in choices.into_iter().enumerate() {
-            let left = tabs.left() + 3.0 + index as f32 * width;
-            let tab = Rect::from_min_size(pos2(left, tabs.top() + 3.0), vec2(width, 24.0));
-            let active = days == self.days;
-            let response = ui
-                .interact(tab, ui.scope_id().with(("period", index)), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            response.widget_info(|| WidgetInfo::selected(Role::Button, true, active, name));
-            let p = ui.painter();
-            if active {
-                p.rect_filled(tab, 7.0, colors.free);
-            }
-            let ink = if active || response.hovered() {
-                colors.ink
-            } else {
-                colors.ink_2
-            };
-            p.text(
-                tab.center(),
-                Align2::CENTER_CENTER,
-                name,
-                regular(12.0),
-                ink,
-            );
-            if response.clicked() {
-                self.days = days;
-                self.clearing = None;
-            }
+        if let Some(index) = segments(ui, tabs, "period", &names, active, colors) {
+            self.days = choices[index].0;
+            self.clearing = None;
         }
     }
 

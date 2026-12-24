@@ -7,10 +7,11 @@ mod list;
 mod paint;
 mod performance;
 mod rail;
+mod settings;
 mod theme;
 
 use crate::history::History;
-use crate::model::{self, Group, Item, Kind, Model};
+use crate::model::{Group, Item, Kind, Model};
 use crate::sys::kill::{self, Method};
 use crate::sys::machine::Machine;
 use crate::sys::process::{ProcKey, Process};
@@ -18,13 +19,14 @@ use crate::sys::{Sampler, apps};
 use crate::text::{bytes, tr};
 use eframe::egui::{
     self, Align, CentralPanel, CornerRadius, Frame, Key, Layout, Margin, Modifiers, Panel, Rangef,
-    Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, ViewportCommand, vec2,
+    Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, ViewportCommand, WindowLevel, vec2,
 };
 use history::Usages;
 use icons::Icons;
 use list::List;
 use performance::Timeline;
 use rail::Page;
+use settings::Settings;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -64,6 +66,7 @@ pub struct App {
     model: Arc<Mutex<Model>>,
     machine: Machine,
     page: Page,
+    settings: Settings,
     timeline: Timeline,
     usages: Usages,
     list: List,
@@ -115,14 +118,16 @@ fn small_footprint() -> eframe::egui_wgpu::WgpuConfiguration {
 impl App {
     fn new(ctx: &egui::Context) -> Self {
         theme::install(ctx);
+        let settings = Settings::load();
+        apply(ctx, &settings);
         let model = Arc::new(Mutex::new(Model {
+            wanted_interval: settings.interval,
             history: History::load(),
             ..Default::default()
         }));
         let (shared, ctx) = (model.clone(), ctx.clone());
         std::thread::spawn(move || {
             let mut sampler = Sampler::new();
-            let interval = Duration::from_secs(model::INTERVAL as u64);
             let mut saved = Instant::now();
             loop {
                 let start = Instant::now();
@@ -134,6 +139,7 @@ impl App {
                     save(&model.history);
                     saved = Instant::now();
                 }
+                let interval = Duration::from_secs(model.interval as u64);
                 drop(model);
                 ctx.request_repaint();
                 std::thread::sleep(interval.saturating_sub(start.elapsed()));
@@ -142,7 +148,8 @@ impl App {
         Self {
             model,
             machine: Machine::read(),
-            page: Page::default(),
+            page: settings.start,
+            settings,
             timeline: Timeline::default(),
             usages: Usages::default(),
             list: List::default(),
@@ -209,10 +216,10 @@ impl App {
         });
     }
 
-    /// Quits right away when the app itself can ask about unsaved work, and
+    /// Unless told to always ask, quits right away when the app itself can ask about unsaved work, and
     /// asks first in every other case.
     fn request(&mut self, target: Target, method: Method) {
-        if target.is_app && method == Method::Quit {
+        if target.is_app && method == Method::Quit && !self.settings.confirm {
             self.close(target, method);
         } else {
             self.confirm = Some((target, method));
@@ -332,6 +339,10 @@ impl App {
             ui.label(RichText::new(format!("{verb} {} ?", target.name)).font(theme::semibold(16.0)));
             ui.add_space(4.0);
             let mut about = match method {
+                Method::Quit if target.is_app => tr(
+                    "It can still ask about unsaved work.",
+                    "L’app pourra encore te proposer d’enregistrer ton travail.",
+                ),
                 Method::Quit => tr(
                     "It is asked to stop cleanly. macOS restarts some background processes by itself.",
                     "Il s’arrêtera proprement. macOS relance lui-même certains processus d’arrière-plan.",
@@ -398,6 +409,16 @@ fn target(model: &Model, item: Item) -> Option<Target> {
         memory: process.memory,
         is_app: group.kind == Kind::App && process.key == group.key,
     })
+}
+
+fn apply(ctx: &egui::Context, settings: &Settings) {
+    ctx.set_theme(settings.theme);
+    let level = if settings.on_top {
+        WindowLevel::AlwaysOnTop
+    } else {
+        WindowLevel::Normal
+    };
+    ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
 }
 
 fn save(history: &History) {
@@ -503,6 +524,18 @@ impl eframe::App for App {
                     if self.usages.show(ui, &model, &self.machine, &mut self.icons) {
                         model.history.clear();
                         save(&model.history);
+                    }
+                    None
+                }
+                Page::Settings => {
+                    let before = self.settings;
+                    self.settings.show(ui);
+                    if self.settings != before {
+                        apply(&ctx, &self.settings);
+                        model.wanted_interval = self.settings.interval;
+                        if let Err(error) = self.settings.save() {
+                            eprintln!("The settings could not be saved: {error}");
+                        }
                     }
                     None
                 }

@@ -1,5 +1,6 @@
 mod history;
 mod model;
+mod storage;
 mod sys;
 mod text;
 mod ui;

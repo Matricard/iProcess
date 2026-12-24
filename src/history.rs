@@ -4,11 +4,12 @@
 //! this Mac, in one small text file.
 
 use crate::model::Group;
+use crate::storage;
 use crate::sys::process::ProcKey;
 use crate::sys::traffic::{self, Traffic};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Days kept, today included.
 pub const DAYS: i64 = 30;
@@ -55,12 +56,11 @@ pub struct Summary {
 
 impl History {
     pub fn load() -> Self {
-        let file = std::env::var_os("HOME")
-            .map(|home| Path::new(&home).join("Library/Application Support/iProcess/history.tsv"));
-        let text = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok());
+        let file = storage::file("history.tsv");
+        let text = storage::read(file.as_deref());
         Self {
             file,
-            days: parse(&text.unwrap_or_default()),
+            days: parse(&text),
             ..Default::default()
         }
     }
@@ -69,13 +69,7 @@ impl History {
         let Some(file) = &self.file else {
             return Ok(());
         };
-        if let Some(folder) = file.parent() {
-            std::fs::create_dir_all(folder)?;
-        }
-        // A crash in the middle must not leave half a file.
-        let draft = file.with_extension("tmp");
-        std::fs::write(&draft, format(&self.days))?;
-        std::fs::rename(draft, file)
+        storage::write(file, &format(&self.days))
     }
 
     pub fn clear(&mut self) {

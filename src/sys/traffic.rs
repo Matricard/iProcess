@@ -78,6 +78,8 @@ fn start() -> Option<(std::process::Child, File)> {
         .stderr(Stdio::null());
     unsafe {
         command.pre_exec(|| {
+            // The signal that ends it with the terminal may have been turned off.
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
             libc::setsid();
             libc::ioctl(1, libc::TIOCSCTTY.into(), 0);
             Ok(())

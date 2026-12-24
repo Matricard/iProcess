@@ -1,21 +1,23 @@
 //! Frame of the window: centered title, and the rail that lists the pages.
 
+use super::EDGE;
 use super::theme::{palette, semibold};
 use crate::text::tr;
 use eframe::egui::{
-    Color32, CursorIcon, Painter, Pos2, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
-    pos2, vec2,
+    Color32, CursorIcon, Painter, Pos2, Rect, Role, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
+    WidgetInfo, pos2, vec2,
 };
 
 const BUTTON: f32 = 36.0;
 const GAP: f32 = 8.0;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
     #[default]
     Processes,
     Performance,
     History,
+    Settings,
 }
 
 /// The app's graph and its name, centered in `bar`.
@@ -55,14 +57,18 @@ pub fn show(ui: &mut Ui, rail: Rect, current: Page) -> Option<Page> {
         (Page::Processes, tr("Processes", "Processus")),
         (Page::Performance, tr("Performance", "Performances")),
         (Page::History, tr("History", "Historique")),
+        (Page::Settings, tr("Settings", "Paramètres")),
     ]
     .into_iter()
     .enumerate()
     {
-        let corner = pos2(
-            rail.center().x - BUTTON / 2.0,
-            rail.top() + 2.0 + index as f32 * (BUTTON + GAP),
-        );
+        let top = if page == Page::Settings {
+            // On its own, level with the bottom of the panel.
+            rail.bottom() - EDGE - BUTTON
+        } else {
+            rail.top() + 2.0 + index as f32 * (BUTTON + GAP)
+        };
+        let corner = pos2(rail.center().x - BUTTON / 2.0, top);
         let rect = Rect::from_min_size(corner, vec2(BUTTON, BUTTON));
         let active = page == current;
         let id = ui.scope_id().with(("page", index));
@@ -89,6 +95,7 @@ pub fn show(ui: &mut Ui, rail: Rect, current: Page) -> Option<Page> {
             Page::Processes => list_glyph(p, rect.center(), ink),
             Page::Performance => chart_glyph(p, rect.center(), ink),
             Page::History => clock_glyph(p, rect.center(), ink),
+            Page::Settings => gear_glyph(p, rect.center(), ink),
         }
     }
     picked
@@ -127,4 +134,16 @@ fn clock_glyph(p: &Painter, c: Pos2, ink: Color32) {
             .to_vec(),
         stroke,
     );
+}
+
+fn gear_glyph(p: &Painter, c: Pos2, ink: Color32) {
+    let stroke = Stroke::new(1.6, ink);
+    let teeth = 8;
+    let tooth = std::f32::consts::TAU / teeth as f32;
+    let outline = (0..teeth).flat_map(|i| {
+        [(-0.30, 6.2), (-0.17, 8.6), (0.17, 8.6), (0.30, 6.2)]
+            .map(|(turn, radius)| c + radius * Vec2::angled((i as f32 + turn) * tooth))
+    });
+    p.add(Shape::closed_line(outline.collect(), stroke));
+    p.circle_stroke(c, 2.8, stroke);
 }
