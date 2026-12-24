@@ -1,0 +1,82 @@
+//! Everything that talks to macOS. No UI code here.
+
+pub mod apps;
+mod ffi;
+pub mod host;
+mod iokit;
+pub mod kill;
+pub mod process;
+
+use host::{Host, Memory};
+use process::{Process, ProcessReader};
+use std::time::Instant;
+
+/// One reading of the whole machine.
+#[derive(Clone, Default)]
+pub struct Sample {
+    pub memory: Memory,
+    pub gpu_memory: u64,
+    /// Load per core, 0..=1.
+    pub cores: Vec<f32>,
+    pub gpu: Option<f32>,
+    /// Bytes per second: read, written.
+    pub disk: (f32, f32),
+    /// Bytes per second: received, sent.
+    pub network: (f32, f32),
+    pub processes: Vec<Process>,
+}
+
+impl Sample {
+    pub fn cpu(&self) -> f32 {
+        self.cores.iter().sum::<f32>() / self.cores.len().max(1) as f32
+    }
+}
+
+/// When, disk bytes, network bytes. Cumulative since boot.
+type Totals = (Instant, (u64, u64), (u64, u64));
+
+pub struct Sampler {
+    host: Host,
+    processes: ProcessReader,
+    previous: Option<Totals>,
+}
+
+impl Sampler {
+    pub fn new() -> Self {
+        let mut host = Host::new();
+        let cores = host.cores().len();
+        Self {
+            host,
+            processes: ProcessReader::new(cores),
+            previous: None,
+        }
+    }
+
+    pub fn sample(&mut self) -> Sample {
+        let gpu = iokit::read_gpu();
+        let processes = self.processes.read(&gpu.time_by_pid);
+        let (disk, network, now) = (iokit::read_disk(), host::read_network(), Instant::now());
+        let (mut disk_rate, mut network_rate) = Default::default();
+        if let Some((at, old_disk, old_network)) = self.previous {
+            let secs = (now - at).as_secs_f32();
+            let rate = |new: (u64, u64), old: (u64, u64)| {
+                (
+                    new.0.saturating_sub(old.0) as f32 / secs,
+                    new.1.saturating_sub(old.1) as f32 / secs,
+                )
+            };
+            disk_rate = rate(disk, old_disk);
+            network_rate = rate(network, old_network);
+        }
+        self.previous = Some((now, disk, network));
+        Sample {
+            memory: self.host.memory(),
+            gpu_memory: gpu.memory,
+            cores: self.host.cores(),
+            gpu: gpu.utilization,
+            disk: disk_rate,
+            network: network_rate,
+            processes,
+        }
+    }
+}

@@ -1,0 +1,441 @@
+//! Per-process readings.
+//!
+//! macOS lets us read detailed counters only for the user's own processes. For
+//! the others we ask `/usr/bin/top` and `/bin/ps`, which Apple ships with the
+//! rights to read them, so iProcess itself never needs an administrator password.
+
+use super::ffi::*;
+use std::collections::HashMap;
+use std::ffi::{CStr, c_void};
+use std::mem::{size_of, zeroed};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+/// `top` costs about 0.25 s of CPU per run, so it runs rarely.
+const TOP_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Identifies a process even if macOS reuses its PID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct ProcKey {
+    pub pid: i32,
+    /// Start time in mach units, 0 when macOS does not disclose it.
+    pub start: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Process {
+    pub key: ProcKey,
+    /// PID of the app macOS holds responsible for this process.
+    pub leader: i32,
+    pub name: String,
+    pub path: String,
+    /// Belongs to the current user, so it can be closed.
+    pub mine: bool,
+    /// Physical footprint: resident + compressed + swapped + GPU memory.
+    pub memory: u64,
+    pub peak: u64,
+    pub resident: u64,
+    pub neural: u64,
+    /// Share of the whole machine, 0..=1.
+    pub cpu: f32,
+    pub gpu: f32,
+    /// Bytes per second.
+    pub disk: f32,
+    pub watts: f32,
+}
+
+#[derive(Clone)]
+struct Identity {
+    name: String,
+    path: String,
+    leader: i32,
+    comm: [libc::c_char; 16],
+}
+
+#[derive(Clone, Copy, Default)]
+struct Counters {
+    cpu_ns: u64,
+    gpu_ns: u64,
+    disk: u64,
+    energy_nj: u64,
+}
+
+type ResponsibleFn = unsafe extern "C" fn(i32) -> i32;
+
+pub struct ProcessReader {
+    uid: u32,
+    cores: f32,
+    /// Mach time units to nanoseconds.
+    timebase: f64,
+    responsible: Option<ResponsibleFn>,
+    identities: HashMap<ProcKey, Identity>,
+    previous: HashMap<ProcKey, Counters>,
+    previous_at: Option<Instant>,
+    top: HashMap<i32, u64>,
+    top_at: Option<Instant>,
+}
+
+impl ProcessReader {
+    pub fn new(cores: usize) -> Self {
+        let mut timebase = MachTimebase { numer: 1, denom: 1 };
+        unsafe { mach_timebase_info(&mut timebase) };
+        // Not in the public SDK, so look it up at run time and live without it if needed.
+        let responsible = unsafe {
+            let symbol = libc::dlsym(
+                libc::RTLD_DEFAULT,
+                c"responsibility_get_pid_responsible_for_pid".as_ptr(),
+            );
+            (!symbol.is_null()).then(|| std::mem::transmute::<*mut c_void, ResponsibleFn>(symbol))
+        };
+        Self {
+            uid: unsafe { libc::getuid() },
+            cores: cores.max(1) as f32,
+            timebase: f64::from(timebase.numer) / f64::from(timebase.denom),
+            responsible,
+            identities: HashMap::new(),
+            previous: HashMap::new(),
+            previous_at: None,
+            top: HashMap::new(),
+            top_at: None,
+        }
+    }
+
+    pub fn read(&mut self, gpu_time: &HashMap<i32, u64>) -> Vec<Process> {
+        if self.top_at.is_none_or(|at| at.elapsed() >= TOP_INTERVAL) {
+            self.top = read_top();
+            self.top_at = Some(Instant::now());
+        }
+        let ps = read_ps();
+        let now = Instant::now();
+        let elapsed = self.previous_at.map(|at| (now - at).as_secs_f32());
+
+        let mut processes = Vec::with_capacity(1024);
+        let mut counters = HashMap::with_capacity(1024);
+        let mut identities = HashMap::with_capacity(1024);
+
+        for pid in all_pids() {
+            let Some(info) = short_info(pid) else {
+                continue;
+            };
+            let usage = rusage(pid);
+            let key = ProcKey {
+                pid,
+                start: usage.map_or(0, |u| u.proc_start_abstime),
+            };
+            let identity = match self.identities.remove(&key) {
+                // `comm` changes when a process execs another program.
+                Some(known) if known.comm == info.comm => known,
+                _ => self.identify(pid, &info),
+            };
+
+            let mut process = Process {
+                key,
+                leader: identity.leader,
+                name: identity.name.clone(),
+                path: identity.path.clone(),
+                mine: info.uid == self.uid,
+                ..Default::default()
+            };
+            let mut current = Counters {
+                gpu_ns: gpu_time.get(&pid).copied().unwrap_or(0),
+                ..Default::default()
+            };
+            if let Some(u) = usage {
+                process.memory = u.phys_footprint;
+                process.peak = u.lifetime_max_phys_footprint;
+                process.resident = u.resident_size;
+                process.neural = u.neural_footprint;
+                current.cpu_ns = ((u.user_time + u.system_time) as f64 * self.timebase) as u64;
+                current.disk = u.diskio_bytesread + u.diskio_byteswritten;
+                current.energy_nj = u.energy_nj;
+            } else {
+                let (resident, cpu_ns) = ps.get(&pid).copied().unwrap_or_default();
+                process.resident = resident;
+                process.memory = self.top.get(&pid).copied().unwrap_or(resident);
+                current.cpu_ns = cpu_ns;
+            }
+            if let (Some(before), Some(secs)) = (self.previous.get(&key), elapsed) {
+                let rate = |now: u64, before: u64| now.saturating_sub(before) as f32 / secs;
+                process.cpu = (rate(current.cpu_ns, before.cpu_ns) / 1e9 / self.cores).min(1.0);
+                process.gpu = (rate(current.gpu_ns, before.gpu_ns) / 1e9).min(1.0);
+                process.disk = rate(current.disk, before.disk);
+                process.watts = rate(current.energy_nj, before.energy_nj) / 1e9;
+            }
+            counters.insert(key, current);
+            identities.insert(key, identity);
+            processes.push(process);
+        }
+        self.previous = counters;
+        self.previous_at = Some(now);
+        self.identities = identities;
+        processes
+    }
+
+    fn identify(&self, pid: i32, info: &BsdShortInfo) -> Identity {
+        let comm = unsafe { CStr::from_ptr(info.comm.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let path = path_of(pid).unwrap_or_default();
+        let base = path
+            .rsplit('/')
+            .next()
+            .filter(|b| !b.is_empty())
+            .unwrap_or(&comm);
+        let mut name = if pid == 0 {
+            "kernel_task".to_owned()
+        } else {
+            base.to_owned()
+        };
+        if is_interpreter(base)
+            && let Some(script) = script_of(pid)
+        {
+            name = format!("{base} · {script}");
+        }
+        let leader = match self.responsible.map(|f| unsafe { f(pid) }) {
+            Some(leader) if leader > 0 => leader,
+            _ => pid,
+        };
+        Identity {
+            name,
+            path,
+            leader,
+            comm: info.comm,
+        }
+    }
+}
+
+fn all_pids() -> Vec<i32> {
+    let mut pids = vec![0i32; 8192];
+    loop {
+        let bytes = (pids.len() * size_of::<i32>()) as i32;
+        let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        let count = count.max(0) as usize;
+        if count < pids.len() {
+            pids.truncate(count);
+            return pids;
+        }
+        pids.resize(count * 2, 0);
+    }
+}
+
+fn short_info(pid: i32) -> Option<BsdShortInfo> {
+    let mut info: BsdShortInfo = unsafe { zeroed() };
+    let size = size_of::<BsdShortInfo>() as i32;
+    let read =
+        unsafe { libc::proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, (&raw mut info).cast(), size) };
+    (read == size).then_some(info)
+}
+
+fn rusage(pid: i32) -> Option<RusageInfoV6> {
+    let mut usage: RusageInfoV6 = unsafe { zeroed() };
+    let result = unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V6, (&raw mut usage).cast()) };
+    (result == 0).then_some(usage)
+}
+
+/// Start time of a live process, to make sure a PID still means what we think.
+pub fn start_time(pid: i32) -> Option<u64> {
+    rusage(pid).map(|u| u.proc_start_abstime)
+}
+
+fn path_of(pid: i32) -> Option<String> {
+    let mut buffer = vec![0u8; 4096];
+    let length = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), 4096) };
+    if length <= 0 {
+        return None;
+    }
+    buffer.truncate(length as usize);
+    Some(String::from_utf8_lossy(&buffer).into_owned())
+}
+
+fn is_interpreter(name: &str) -> bool {
+    let stem = name
+        .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+        .to_lowercase();
+    [
+        "node", "python", "ruby", "deno", "bun", "perl", "php", "java",
+    ]
+    .contains(&stem.as_str())
+}
+
+/// File name of the script an interpreter runs. Only that name is kept: full
+/// command lines can hold secrets.
+fn script_of(pid: i32) -> Option<String> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut size = buffer.len();
+    let result = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 {
+        return None;
+    }
+    parse_script(&buffer[..size])
+}
+
+/// Layout: argc (i32), executable path, NUL padding, then argc NUL-ended arguments.
+fn parse_script(raw: &[u8]) -> Option<String> {
+    let argc = i32::from_ne_bytes(raw.get(..4)?.try_into().ok()?) as usize;
+    let rest = &raw[4..];
+    let end = rest.iter().position(|b| *b == 0)?;
+    let args = end + rest[end..].iter().position(|b| *b != 0)?;
+    let mut list = rest[args..]
+        .split(|b| *b == 0)
+        .take(argc)
+        .skip(1)
+        .map(String::from_utf8_lossy);
+    let mut first = list.next()?;
+    if first == "-m" {
+        return Some(list.next()?.into_owned());
+    }
+    // Stop at inline code (`-c`, `-e`) and at options that may take a value.
+    while first.starts_with("--") && first.contains('=') || first == "-u" {
+        first = list.next()?;
+    }
+    if first.starts_with('-') {
+        return None;
+    }
+    let mut parts = first.rsplit('/').filter(|p| !p.is_empty());
+    let file = parts.next()?;
+    // "index.js" alone says nothing: add the folder.
+    let generic = ["index", "main", "cli", "server", "__main__"];
+    let is_generic = generic.contains(&file.split('.').next().unwrap_or(""));
+    match parts.next().filter(|_| is_generic) {
+        Some(folder) => Some(format!("{folder}/{file}")),
+        None => Some(file.to_owned()),
+    }
+}
+
+/// PID → physical footprint, as reported by `top`.
+fn read_top() -> HashMap<i32, u64> {
+    let output = Command::new("/usr/bin/top")
+        .args(["-l", "1", "-stats", "pid,mem"])
+        .output();
+    let Ok(output) = output else {
+        return HashMap::new();
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines()
+        .skip_while(|line| !line.starts_with("PID"))
+        .skip(1)
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            Some((fields.next()?.parse().ok()?, parse_size(fields.next()?)?))
+        })
+        .collect()
+}
+
+/// PID → (resident bytes, CPU nanoseconds), as reported by `ps`.
+fn read_ps() -> HashMap<i32, (u64, u64)> {
+    let output = Command::new("/bin/ps")
+        .args(["-axo", "pid=,rss=,time="])
+        .env("LC_ALL", "C")
+        .output();
+    let Ok(output) = output else {
+        return HashMap::new();
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse().ok()?;
+            let resident = fields.next()?.parse::<u64>().ok()? * 1024;
+            Some((pid, (resident, parse_time(fields.next()?)?)))
+        })
+        .collect()
+}
+
+/// Parses `"1518M"`, `"7232K"`, `"2G+"`.
+fn parse_size(text: &str) -> Option<u64> {
+    let text = text.trim_end_matches(['+', '-']);
+    let split = text
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(text.len());
+    let value: f64 = text[..split].parse().ok()?;
+    let unit = match text[split..].chars().next() {
+        None | Some('B') => 1u64,
+        Some('K') => 1 << 10,
+        Some('M') => 1 << 20,
+        Some('G') => 1 << 30,
+        Some('T') => 1 << 40,
+        Some(_) => return None,
+    };
+    Some((value * unit as f64) as u64)
+}
+
+/// Parses `"3257:50.18"` (minutes:seconds) into nanoseconds.
+fn parse_time(text: &str) -> Option<u64> {
+    let mut seconds = 0.0;
+    for part in text.split(':') {
+        seconds = seconds * 60.0 + part.parse::<f64>().ok()?;
+    }
+    Some((seconds * 1e9) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("1518M"), Some(1518 << 20));
+        assert_eq!(parse_size("7232K+"), Some(7232 << 10));
+        assert_eq!(parse_size("0B"), Some(0));
+        assert_eq!(parse_size("N/A"), None);
+    }
+
+    #[test]
+    fn times() {
+        assert_eq!(parse_time("99:24.50"), Some(5_964_500_000_000));
+        assert_eq!(parse_time("1:00:00"), Some(3_600_000_000_000));
+    }
+
+    fn raw_args(args: &[&str]) -> Vec<u8> {
+        let mut raw = (args.len() as i32).to_ne_bytes().to_vec();
+        raw.extend(b"/usr/bin/node\0\0\0\0");
+        for arg in args {
+            raw.extend(arg.as_bytes());
+            raw.push(0);
+        }
+        raw.extend(b"SECRET=1\0");
+        raw
+    }
+
+    #[test]
+    fn script_names() {
+        let script = |args: &[&str]| parse_script(&raw_args(args));
+        assert_eq!(
+            script(&["node", "/a/vite/bin/vite.js", "x"]).as_deref(),
+            Some("vite.js")
+        );
+        assert_eq!(
+            script(&["node", "/a/shop/server.js"]).as_deref(),
+            Some("shop/server.js")
+        );
+        assert_eq!(
+            script(&["python3", "-m", "http.server"]).as_deref(),
+            Some("http.server")
+        );
+        // Inline code and environment variables must never show up.
+        assert_eq!(script(&["python3", "-c", "password"]), None);
+        assert_eq!(script(&["node"]), None);
+    }
+
+    #[test]
+    fn reads_itself() {
+        let mut reader = ProcessReader::new(1);
+        let processes = reader.read(&HashMap::new());
+        let me = processes
+            .iter()
+            .find(|p| p.key.pid == std::process::id() as i32)
+            .unwrap();
+        assert!(me.mine && me.memory > 0 && me.key.start > 0);
+        assert!(processes.iter().any(|p| !p.mine && p.memory > 0));
+    }
+}

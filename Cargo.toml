@@ -1,0 +1,27 @@
+[package]
+name = "iprocess"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A fast, honest task manager for Apple silicon Macs"
+
+[dependencies]
+core-foundation = "0.10"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "wgpu_no_default_features"] }
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# eframe draws through wgpu; this turns on its Metal backend only.
+[dependencies.wgpu]
+version = "30"
+default-features = false
+features = ["metal", "wgsl"]

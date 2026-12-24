@@ -1,0 +1,445 @@
+//! The window.
+
+mod detail;
+mod header;
+mod icons;
+mod list;
+mod paint;
+mod theme;
+
+use crate::model::{self, Group, Item, Kind, Model};
+use crate::sys::kill::{self, Method};
+use crate::sys::process::{ProcKey, Process};
+use crate::sys::{Sampler, apps};
+use crate::text::{bytes, tr};
+use eframe::egui::{
+    self, Align, CentralPanel, Frame, Key, Layout, Margin, Modifiers, Panel, Rangef, RichText,
+    Sense, Ui, ViewportCommand, vec2,
+};
+use icons::Icons;
+use list::List;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long an app gets to quit before we offer to force it.
+const PATIENCE: Duration = Duration::from_secs(5);
+const TITLE_BAR: f32 = 46.0;
+
+/// Something the user asked to close.
+#[derive(Clone)]
+struct Target {
+    name: String,
+    /// The main process first.
+    keys: Vec<ProcKey>,
+    memory: u64,
+    is_app: bool,
+}
+
+struct Pending {
+    target: Target,
+    since: Instant,
+}
+
+struct Notice {
+    text: String,
+    /// Offers "Force quit" for this target.
+    force: Option<Target>,
+    since: Instant,
+}
+
+pub struct App {
+    model: Arc<Mutex<Model>>,
+    list: List,
+    icons: Icons,
+    confirm: Option<(Target, Method)>,
+    pending: Vec<Pending>,
+    notice: Option<Notice>,
+}
+
+pub fn run() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("iProcess")
+            .with_inner_size([1120.0, 760.0])
+            .with_min_inner_size([940.0, 520.0])
+            .with_fullsize_content_view(true)
+            .with_title_shown(false)
+            .with_titlebar_shown(false),
+        wgpu_options: small_footprint(),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "iProcess",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))),
+    )
+}
+
+/// A task manager should not be on its own list of memory hogs: keep few frames
+/// in flight and let wgpu allocate small blocks.
+fn small_footprint() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{SurfaceConfig, WgpuConfiguration, WgpuSetup};
+    let mut options = WgpuConfiguration {
+        surface: SurfaceConfig::LOW_LATENCY,
+        ..Default::default()
+    };
+    if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
+        let describe = setup.device_descriptor.clone();
+        setup.device_descriptor = Arc::new(move |adapter| wgpu::DeviceDescriptor {
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..describe(adapter)
+        });
+    }
+    options
+}
+
+impl App {
+    fn new(ctx: &egui::Context) -> Self {
+        theme::install(ctx);
+        let model = Arc::new(Mutex::new(Model::default()));
+        let (shared, ctx) = (model.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut sampler = Sampler::new();
+            let interval = Duration::from_secs(model::INTERVAL as u64);
+            loop {
+                let start = Instant::now();
+                let sample = sampler.sample();
+                let running = apps::running_apps();
+                shared.lock().unwrap().update(sample, &running);
+                ctx.request_repaint();
+                std::thread::sleep(interval.saturating_sub(start.elapsed()));
+            }
+        });
+        Self {
+            model,
+            list: List::default(),
+            icons: Icons::default(),
+            confirm: None,
+            pending: Vec::new(),
+            notice: None,
+        }
+    }
+
+    fn title_bar(&mut self, ui: &mut Ui) {
+        let rect = ui.max_rect();
+        let drag = ui.interact(rect, ui.scope_id().with("drag"), Sense::click_and_drag());
+        if drag.drag_started() {
+            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+        if drag.double_clicked() {
+            let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+        }
+        ui.horizontal_centered(|ui| {
+            ui.add_space(72.0);
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (kind, label) in [
+                (None, tr("All", "Tout")),
+                (Some(Kind::App), tr("Apps", "Apps")),
+                (Some(Kind::Background), tr("Background", "Arrière-plan")),
+                (Some(Kind::System), tr("System", "Système")),
+            ] {
+                let active = self.list.filter == kind;
+                let colors = theme::palette(ui);
+                let text =
+                    RichText::new(label).color(if active { colors.ink } else { colors.ink_2 });
+                let button = egui::Button::new(text).selected(active).fill(if active {
+                    colors.selected
+                } else {
+                    egui::Color32::TRANSPARENT
+                });
+                if ui.add(button).clicked() {
+                    self.list.filter = kind;
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(8.0);
+                let search = egui::TextEdit::singleline(&mut self.list.search)
+                    .hint_text(tr("Name or PID", "Nom ou PID"))
+                    .margin(Margin::symmetric(10, 5))
+                    .desired_width(180.0);
+                let search = ui.add(search);
+                if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+                    search.request_focus();
+                }
+                if search.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                    self.list.search.clear();
+                    search.surrender_focus();
+                }
+                ui.add_space(14.0);
+                ui.checkbox(
+                    &mut self.list.grouped,
+                    tr("Group by app", "Regrouper par app"),
+                );
+            });
+        });
+    }
+
+    /// Quits right away when the app itself can ask about unsaved work, and
+    /// asks first in every other case.
+    fn request(&mut self, target: Target, method: Method) {
+        if target.is_app && method == Method::Quit {
+            self.close(target, method);
+        } else {
+            self.confirm = Some((target, method));
+        }
+    }
+
+    fn close(&mut self, target: Target, method: Method) {
+        self.notice = None;
+        // Helpers follow their app when it quits by itself.
+        let gentle_app = target.is_app && method == Method::Quit;
+        let count = if gentle_app { 1 } else { target.keys.len() };
+        let accepted = kill::close(target.keys[0], method);
+        for key in &target.keys[1..count] {
+            kill::close(*key, method);
+        }
+        if accepted || !kill::is_alive(target.keys[0]) {
+            self.pending.retain(|p| p.target.keys[0] != target.keys[0]);
+            self.pending.push(Pending {
+                target,
+                since: Instant::now(),
+            });
+        } else {
+            let text = format!(
+                "{} {}",
+                tr("macOS refused to close", "macOS a refusé de fermer"),
+                target.name
+            );
+            self.notice = Some(Notice {
+                text,
+                force: None,
+                since: Instant::now(),
+            });
+        }
+    }
+
+    fn follow_pending(&mut self, ctx: &egui::Context) {
+        let mut notice = None;
+        self.pending.retain(|pending| {
+            let Target {
+                name, keys, memory, ..
+            } = &pending.target;
+            let (text, force) = if !kill::is_alive(keys[0]) {
+                let memory = bytes(*memory as f32);
+                let text = if tr("en", "fr") == "fr" {
+                    format!("{name} est fermé. Il occupait {memory}.")
+                } else {
+                    format!("{name} is closed. It was using {memory}.")
+                };
+                (text, None)
+            } else if pending.since.elapsed() > PATIENCE {
+                let text = if tr("en", "fr") == "fr" {
+                    format!("{name} est encore ouvert. Il attend peut-être une réponse.")
+                } else {
+                    format!("{name} is still open. It may be waiting for an answer.")
+                };
+                (text, Some(pending.target.clone()))
+            } else {
+                return true;
+            };
+            notice = Some(Notice {
+                text,
+                force,
+                since: Instant::now(),
+            });
+            false
+        });
+        if notice.is_some() {
+            self.notice = notice;
+        }
+        if !self.pending.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+        let outdated = |notice: &Notice| match &notice.force {
+            // A question stays longer, unless the app has closed meanwhile.
+            Some(target) => {
+                !kill::is_alive(target.keys[0]) || notice.since.elapsed() > Duration::from_secs(30)
+            }
+            None => notice.since.elapsed() > Duration::from_secs(8),
+        };
+        if self.notice.as_ref().is_some_and(outdated) {
+            self.notice = None;
+        }
+    }
+
+    fn show_notice(&mut self, ui: &mut Ui) {
+        let Some(notice) = &self.notice else { return };
+        let mut force = None;
+        ui.horizontal_centered(|ui| {
+            ui.label(&notice.text);
+            let danger = theme::palette(ui).critical;
+            if let Some(target) = &notice.force
+                && paint::button(ui, tr("Force quit", "Forcer à quitter"), Some(danger)).clicked()
+            {
+                force = Some(target.clone());
+            }
+        });
+        if let Some(target) = force {
+            self.notice = None;
+            self.request(target, Method::Force);
+        }
+    }
+
+    fn show_confirm(&mut self, ctx: &egui::Context) {
+        let Some((target, method)) = &self.confirm else {
+            return;
+        };
+        let mut answer = None;
+        let modal = egui::Modal::new(egui::Id::unique("confirm"));
+        let frame = Frame::window(&ctx.global_style()).inner_margin(20);
+        let modal = modal.frame(frame).show(ctx, |ui| {
+            let colors = theme::palette(ui);
+            ui.set_width(360.0);
+            let verb = match method {
+                Method::Quit => tr("Quit", "Quitter"),
+                Method::Force => tr("Force quit", "Forcer à quitter"),
+            };
+            ui.label(RichText::new(format!("{verb} {} ?", target.name)).font(theme::semibold(16.0)));
+            ui.add_space(4.0);
+            let mut about = match method {
+                Method::Quit => tr(
+                    "It is asked to stop cleanly. macOS restarts some background processes by itself.",
+                    "Il s’arrêtera proprement. macOS relance lui-même certains processus d’arrière-plan.",
+                ),
+                Method::Force => tr(
+                    "It stops at once. Unsaved work is lost.",
+                    "Il s’arrête d’un coup. Le travail non enregistré est perdu.",
+                ),
+            }
+            .to_owned();
+            if target.keys.len() > 1 {
+                let count = target.keys.len();
+                about += &format!(" {} : {count}.", tr("Processes closed", "Processus fermés"));
+            }
+            ui.label(RichText::new(about).color(colors.ink_2));
+            ui.add_space(14.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if paint::button(ui, verb, Some(colors.critical)).clicked() {
+                    answer = Some(true);
+                }
+                if paint::button(ui, tr("Cancel", "Annuler"), None).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            answer = Some(true);
+        } else if modal.should_close() {
+            answer = answer.or(Some(false));
+        }
+        if let Some(yes) = answer
+            && let Some((target, method)) = self.confirm.take()
+            && yes
+        {
+            self.close(target, method);
+        }
+    }
+}
+
+fn find(model: &Model, item: Item) -> Option<(&Group, &Process)> {
+    model.groups.iter().find_map(|group| match item {
+        Item::Group(key) => (group.key == key).then_some((group, &group.total)),
+        Item::Process(key) => group
+            .members
+            .iter()
+            .find(|p| p.key == key)
+            .map(|p| (group, p)),
+    })
+}
+
+fn target(model: &Model, item: Item) -> Option<Target> {
+    let (group, process) = find(model, item)?;
+    let mut keys = vec![process.key];
+    if matches!(item, Item::Group(_)) {
+        let helpers = group
+            .members
+            .iter()
+            .filter(|p| p.key != group.key && list::can_close(p));
+        keys.extend(helpers.map(|p| p.key));
+    }
+    Some(Target {
+        name: process.name.clone(),
+        keys,
+        memory: process.memory,
+        is_app: group.kind == Kind::App && process.key == group.key,
+    })
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        frame.set_traffic_lights_position(&ctx, Rangef::new(0.0, TITLE_BAR), 18.0);
+        self.follow_pending(&ctx);
+
+        let shared = self.model.clone();
+        let model = shared.lock().unwrap();
+        let colors = theme::palette(ui);
+        let base = Frame::new().fill(colors.surface);
+        let mut request = None;
+
+        // While a question is open, the keyboard belongs to it.
+        self.show_confirm(&ctx);
+
+        Panel::top("title")
+            .exact_size(TITLE_BAR)
+            .frame(base.inner_margin(Margin::symmetric(12, 0)))
+            .show_separator_line(false)
+            .show(ui, |ui| self.title_bar(ui));
+        Panel::top("machine")
+            .frame(base.inner_margin(Margin {
+                left: 20,
+                right: 20,
+                top: 8,
+                bottom: 18,
+            }))
+            .show(ui, |ui| header::show(ui, &model));
+        if self.notice.is_some() {
+            Panel::bottom("notice")
+                .exact_size(44.0)
+                .frame(
+                    base.fill(colors.raised)
+                        .inner_margin(Margin::symmetric(20, 0)),
+                )
+                .show(ui, |ui| self.show_notice(ui));
+        }
+        let selected = self.list.selected;
+        if let Some(item) = selected {
+            match find(&model, item) {
+                None => self.list.selected = None,
+                Some((group, process)) => {
+                    let panel = Panel::right("detail")
+                        .exact_size(292.0)
+                        .frame(base.inner_margin(Margin {
+                            left: 18,
+                            right: 18,
+                            top: 16,
+                            bottom: 0,
+                        }));
+                    let action = panel
+                        .show(ui, |ui| {
+                            detail::show(ui, &model, item, group, process, &mut self.icons)
+                        })
+                        .inner;
+                    request = action.map(|method| (item, method));
+                }
+            }
+        }
+        CentralPanel::default().frame(base).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+            if self.confirm.is_some() {
+                ui.disable();
+            }
+            if let Some(item) = self.list.show(ui, &model, &mut self.icons) {
+                request = Some((item, Method::Quit));
+            }
+        });
+
+        if let Some((item, method)) = request
+            && let Some(target) = target(&model, item)
+        {
+            self.request(target, method);
+        }
+    }
+}
