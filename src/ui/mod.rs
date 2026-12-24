@@ -1,6 +1,7 @@
 //! The window.
 
 mod header;
+mod history;
 mod icons;
 mod list;
 mod paint;
@@ -8,6 +9,7 @@ mod performance;
 mod rail;
 mod theme;
 
+use crate::history::History;
 use crate::model::{self, Group, Item, Kind, Model};
 use crate::sys::kill::{self, Method};
 use crate::sys::machine::Machine;
@@ -18,6 +20,7 @@ use eframe::egui::{
     self, Align, CentralPanel, CornerRadius, Frame, Key, Layout, Margin, Modifiers, Panel, Rangef,
     Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, ViewportCommand, vec2,
 };
+use history::Usages;
 use icons::Icons;
 use list::List;
 use performance::Timeline;
@@ -25,6 +28,8 @@ use rail::Page;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// How often the history goes to disk. It is also saved when quitting.
+const SAVE: Duration = Duration::from_secs(300);
 /// How long an app gets to quit before we offer to force it.
 const PATIENCE: Duration = Duration::from_secs(5);
 const TITLE_BAR: f32 = 44.0;
@@ -60,6 +65,7 @@ pub struct App {
     machine: Machine,
     page: Page,
     timeline: Timeline,
+    usages: Usages,
     list: List,
     icons: Icons,
     confirm: Option<(Target, Method)>,
@@ -109,16 +115,26 @@ fn small_footprint() -> eframe::egui_wgpu::WgpuConfiguration {
 impl App {
     fn new(ctx: &egui::Context) -> Self {
         theme::install(ctx);
-        let model = Arc::new(Mutex::new(Model::default()));
+        let model = Arc::new(Mutex::new(Model {
+            history: History::load(),
+            ..Default::default()
+        }));
         let (shared, ctx) = (model.clone(), ctx.clone());
         std::thread::spawn(move || {
             let mut sampler = Sampler::new();
             let interval = Duration::from_secs(model::INTERVAL as u64);
+            let mut saved = Instant::now();
             loop {
                 let start = Instant::now();
                 let sample = sampler.sample();
                 let running = apps::running_apps();
-                shared.lock().unwrap().update(sample, &running);
+                let mut model = shared.lock().unwrap();
+                model.update(sample, &running);
+                if saved.elapsed() >= SAVE {
+                    save(&model.history);
+                    saved = Instant::now();
+                }
+                drop(model);
                 ctx.request_repaint();
                 std::thread::sleep(interval.saturating_sub(start.elapsed()));
             }
@@ -128,6 +144,7 @@ impl App {
             machine: Machine::read(),
             page: Page::default(),
             timeline: Timeline::default(),
+            usages: Usages::default(),
             list: List::default(),
             icons: Icons::default(),
             confirm: None,
@@ -150,7 +167,7 @@ impl App {
         rail::title(ui, rect);
     }
 
-    /// Filters, grouping and search.
+    /// Filters and search.
     fn toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal_centered(|ui| {
             let colors = theme::palette(ui);
@@ -188,11 +205,6 @@ impl App {
                     self.list.search.clear();
                     search.surrender_focus();
                 }
-                ui.add_space(14.0);
-                ui.checkbox(
-                    &mut self.list.grouped,
-                    tr("Group by app", "Regrouper par app"),
-                );
             });
         });
     }
@@ -388,14 +400,24 @@ fn target(model: &Model, item: Item) -> Option<Target> {
     })
 }
 
+fn save(history: &History) {
+    if let Err(error) = history.save() {
+        eprintln!("The history could not be saved: {error}");
+    }
+}
+
 impl eframe::App for App {
+    fn on_exit(&mut self) {
+        save(&self.model.lock().unwrap().history);
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         frame.set_traffic_lights_position(&ctx, Rangef::new(0.0, TITLE_BAR), 18.0);
         self.follow_pending(&ctx);
 
         let shared = self.model.clone();
-        let model = shared.lock().unwrap();
+        let mut model = shared.lock().unwrap();
         let colors = theme::palette(ui);
         let mut request = None;
 
@@ -477,6 +499,13 @@ impl eframe::App for App {
                 Page::Performance => self
                     .timeline
                     .show(ui, &model, &self.machine, &mut self.icons),
+                Page::History => {
+                    if self.usages.show(ui, &model, &self.machine, &mut self.icons) {
+                        model.history.clear();
+                        save(&model.history);
+                    }
+                    None
+                }
             };
         });
 

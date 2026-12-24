@@ -21,6 +21,8 @@ The interface is in English, or in French when macOS is.
 - **Tells who caused a spike.** The Performance page puts CPU, GPU, memory, disk
   and network on one two-minute timeline. Click any moment to list the apps
   behind it, even those that have ended since.
+- **Keeps a history.** What each app downloaded and wrote to the SSD, over 30
+  days. It is counted while iProcess is open and never leaves your Mac.
 - **Closes things safely.** Click ✕ to quit, right-click to force. A process is
   identified by PID *and* start time, so a reused PID is never hit by mistake.
 
@@ -68,6 +70,7 @@ You need macOS 14 or later and [Rust](https://rustup.rs).
 | Path | Role |
 | --- | --- |
 | `src/sys/` | Everything that talks to macOS |
+| `src/history.rs` | Downloads and SSD writes, day by day |
 | `src/model.rs` | Grouping, history, sorting |
 | `src/ui/` | The window, built with [egui](https://github.com/emilk/egui) |
 

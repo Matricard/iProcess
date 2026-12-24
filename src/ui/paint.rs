@@ -1,8 +1,7 @@
 //! Small drawing helpers shared by the views.
 
-use super::theme::Palette;
 use eframe::egui::{
-    self, Align2, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui,
+    self, Align2, Color32, FontId, Painter, Pos2, Rect, Response, Shape, Stroke, Ui,
     epaint::text::{LayoutJob, TextWrapping},
     pos2, vec2,
 };
@@ -84,37 +83,6 @@ pub fn area(p: &Painter, rect: Rect, curve: &Curve) {
     }
     p.add(Shape::mesh(mesh));
     p.line(points, Stroke::new(1.75, curve.color));
-}
-
-/// Area with its baseline, and a crosshair on hover.
-pub fn curve(ui: &mut Ui, rect: Rect, colors: &Palette, curve: &Curve) -> Response {
-    let response = ui.allocate_rect(rect, Sense::hover());
-    let p = ui.painter();
-    let count = curve.series.len();
-    p.hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, colors.line));
-    area(p, rect, curve);
-    if let Some(pointer) = response.hover_pos()
-        && count > 0
-    {
-        let back = ((rect.right() - pointer.x) / curve.step(rect)).round() as usize;
-        let index = (count - 1).saturating_sub(back);
-        let point = curve.at(rect, index);
-        p.vline(point.x, rect.y_range(), Stroke::new(1.0, colors.ink_3));
-        p.circle(point, 4.0, curve.color, Stroke::new(2.0, colors.surface));
-        let ago = (count - 1 - index) * crate::model::INTERVAL;
-        let when = if ago == 0 {
-            crate::text::tr("now", "maintenant").to_owned()
-        } else if ago < 60 {
-            format!("−{ago} s")
-        } else {
-            format!("−{} min {:02} s", ago / 60, ago % 60)
-        };
-        let label = format!("{}  ·  {when}", (curve.format)(curve.series[index]));
-        response.clone().on_hover_ui_at_pointer(|ui| {
-            ui.label(label);
-        });
-    }
-    response
 }
 
 /// Text button with an optional emphasis color.

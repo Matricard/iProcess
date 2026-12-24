@@ -1,3 +1,4 @@
+mod history;
 mod model;
 mod sys;
 mod text;

@@ -1,5 +1,6 @@
 //! Turns raw samples into what the window shows: apps, history, sorting.
 
+use crate::history::{self, History};
 use crate::sys::process::{ProcKey, Process};
 use crate::sys::{Sample, apps};
 use std::cmp::Ordering;
@@ -136,6 +137,7 @@ pub struct Model {
     pub moments: VecDeque<Moment>,
     pub disk: Series,
     pub network: Series,
+    pub history: History,
 }
 
 impl Model {
@@ -158,6 +160,12 @@ impl Model {
         push(&mut self.moments, moment);
         push(&mut self.disk, sample.disk.0 + sample.disk.1);
         push(&mut self.network, sample.network.0 + sample.network.1);
+        self.history.record(
+            history::today(),
+            &self.groups,
+            &sample.traffic,
+            sample.written,
+        );
         self.sample = sample;
     }
 }

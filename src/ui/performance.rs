@@ -290,7 +290,7 @@ impl Timeline {
 
 /// Top of a scale without a natural limit. At least 1 MB/s, so that a few
 /// stray bytes do not look like a storm.
-pub fn peak(series: &Series) -> f32 {
+fn peak(series: &Series) -> f32 {
     series.iter().copied().fold(1024.0 * 1024.0, f32::max)
 }
 

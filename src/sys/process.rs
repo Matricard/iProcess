@@ -38,6 +38,8 @@ pub struct Process {
     pub gpu: f32,
     /// Bytes per second.
     pub disk: f32,
+    /// Bytes written to disk since it started.
+    pub written: u64,
 }
 
 #[derive(Clone)]
@@ -138,6 +140,7 @@ impl ProcessReader {
             if let Some(u) = usage {
                 process.memory = u.phys_footprint;
                 current.cpu_ns = ((u.user_time + u.system_time) as f64 * self.timebase) as u64;
+                process.written = u.diskio_byteswritten;
                 current.disk = u.diskio_bytesread + u.diskio_byteswritten;
             } else {
                 let (resident, cpu_ns) = ps.get(&pid).copied().unwrap_or_default();

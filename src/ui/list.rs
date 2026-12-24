@@ -26,7 +26,6 @@ const COLUMNS: [(Column, f32); 4] = [
 
 pub struct List {
     pub filter: Option<Kind>,
-    pub grouped: bool,
     pub search: String,
     pub selected: Option<Item>,
     column: Column,
@@ -42,7 +41,6 @@ impl Default for List {
     fn default() -> Self {
         Self {
             filter: None,
-            grouped: true,
             search: String::new(),
             selected: None,
             column: Column::Memory,
@@ -160,13 +158,8 @@ impl List {
             if self.filter.is_some_and(|kind| kind != group.kind) {
                 continue;
             }
-            if self.grouped {
-                if matches(&group.total) || group.members.iter().any(matches) {
-                    tops.push(row(Item::Group(group.key), &group.total, group, false));
-                }
-            } else {
-                let found = group.members.iter().filter(|p| matches(p));
-                tops.extend(found.map(|p| row(Item::Process(p.key), p, group, false)));
+            if matches(&group.total) || group.members.iter().any(matches) {
+                tops.push(row(Item::Group(group.key), &group.total, group, false));
             }
         }
         self.sort(&mut tops, hold);
@@ -176,7 +169,7 @@ impl List {
             rows.push(top);
             // When only a helper matches the search, show that helper: closing
             // the whole app instead would be an easy mistake.
-            let reveal = self.grouped && !needle.is_empty() && !matches(&group.total);
+            let reveal = !needle.is_empty() && !matches(&group.total);
             if (reveal || self.open.contains(&item)) && group.members.len() > 1 {
                 let mut children: Vec<_> = group
                     .members
@@ -322,7 +315,7 @@ impl List {
         let (name, cells) = layout(rect);
         let y = rect.center().y;
         let mut x = name.left() + if row.child { 46.0 } else { 0.0 };
-        if self.grouped && !row.child {
+        if !row.child {
             if expandable {
                 let hit = Rect::from_center_size(pos2(x + 5.0, y), vec2(22.0, ROW));
                 let toggle = ui.interact(hit, id.with("toggle"), Sense::click());

@@ -1,25 +1,19 @@
-//! Machine overview: where the unified memory is, then CPU, GPU, disk, network.
+//! Where the unified memory is.
 
-use super::paint::{Curve, curve};
-use super::performance::peak;
 use super::theme::{Palette, palette, regular, semibold};
-use crate::model::{HISTORY, Model};
+use crate::model::Model;
 use crate::sys::host::Pressure;
-use crate::text::{bytes, percent, rate, tr};
+use crate::text::{bytes, tr};
 use eframe::egui::{
-    Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+    Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
-use std::collections::VecDeque;
 
 const HEIGHT: f32 = 128.0;
 
 pub fn show(ui: &mut Ui, model: &Model) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
     let colors = palette(ui);
-    let memory_width = (rect.width() * 0.5).max(400.0);
-    let (memory, tiles) = rect.split_left_right_at_x(rect.left() + memory_width);
-    show_memory(ui, memory.with_max_x(memory.right() - 28.0), model, &colors);
-    show_tiles(ui, tiles, model, &colors);
+    show_memory(ui, rect, model, &colors);
 }
 
 fn show_memory(ui: &mut Ui, rect: Rect, model: &Model, colors: &Palette) {
@@ -213,63 +207,4 @@ fn show_memory(ui: &mut Ui, rect: Rect, model: &Model, colors: &Palette) {
         regular(12.0),
         colors.ink_3,
     );
-}
-
-fn show_tiles(ui: &mut Ui, rect: Rect, model: &Model, colors: &Palette) {
-    let s = &model.sample;
-    let gap = vec2(24.0, 14.0);
-    let size = (rect.size() - gap) / 2.0;
-    let gpu = s.gpu.map_or("—".to_owned(), percent);
-    type Tile<'a> = (&'a str, String, &'a VecDeque<f32>, f32, fn(f32) -> String);
-    let tiles: [Tile; 4] = [
-        ("CPU", percent(s.cpu()), &model.cpu, 1.0, percent),
-        ("GPU", gpu, &model.gpu, 1.0, percent),
-        (
-            tr("Disk", "Disque"),
-            rate(s.disk.0 + s.disk.1),
-            &model.disk,
-            peak(&model.disk),
-            rate,
-        ),
-        (
-            tr("Network", "Réseau"),
-            rate(s.network.0 + s.network.1),
-            &model.network,
-            peak(&model.network),
-            rate,
-        ),
-    ];
-    for (index, (name, value, series, max, format)) in tiles.into_iter().enumerate() {
-        let cell = vec2((index % 2) as f32, (index / 2) as f32);
-        let origin: Pos2 = rect.min + cell * (size + gap);
-        let tile = Rect::from_min_size(origin, size);
-        let p = ui.painter();
-        p.text(
-            tile.left_top(),
-            Align2::LEFT_TOP,
-            name,
-            regular(12.0),
-            colors.ink_2,
-        );
-        p.text(
-            tile.right_top(),
-            Align2::RIGHT_TOP,
-            value,
-            semibold(13.0),
-            colors.ink,
-        );
-        let plot = tile.with_min_y(tile.top() + 20.0);
-        curve(
-            ui,
-            plot,
-            colors,
-            &Curve {
-                series,
-                span: HISTORY,
-                max,
-                color: colors.blue,
-                format,
-            },
-        );
-    }
 }

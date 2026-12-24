@@ -24,8 +24,17 @@ fn decimal(text: String) -> String {
     }
 }
 
-/// Binary units, like Activity Monitor and the RAM size on the box.
+/// Binary units, as Activity Monitor uses for memory.
 pub fn bytes(value: f32) -> String {
+    scaled(value, 1024.0)
+}
+
+/// Decimal units, as Activity Monitor uses for disk and network totals.
+pub fn volume(value: u64) -> String {
+    scaled(value as f32, 1000.0)
+}
+
+fn scaled(value: f32, step: f32) -> String {
     let units = if french() {
         ["o", "Ko", "Mo", "Go", "To"]
     } else {
@@ -33,7 +42,7 @@ pub fn bytes(value: f32) -> String {
     };
     let (mut value, mut unit) = (value.abs(), 0);
     while value >= 999.5 && unit < units.len() - 1 {
-        value /= 1024.0;
+        value /= step;
         unit += 1;
     }
     let digits = match unit {
@@ -55,6 +64,26 @@ pub fn capacity(value: u64) -> String {
     let gigabytes = value as f64 / 1e9;
     let unit = if french() { "Go" } else { "GB" };
     decimal(format!("{gigabytes:.0} {unit}"))
+}
+
+/// A number of days since 1970 as "24 déc." or "Dec 24".
+pub fn date(day: i64) -> String {
+    let seconds = day * 86_400;
+    let mut time: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::gmtime_r(&seconds, &mut time) };
+    let month = time.tm_mon as usize % 12;
+    if french() {
+        let months = [
+            "janv.", "févr.", "mars", "avr.", "mai", "juin", "juill.", "août", "sept.", "oct.",
+            "nov.", "déc.",
+        ];
+        format!("{} {}", time.tm_mday, months[month])
+    } else {
+        let months = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        format!("{} {}", months[month], time.tm_mday)
+    }
 }
 
 /// Days, hours and minutes, without the units that are zero at the front.
@@ -93,4 +122,17 @@ pub fn percent(share: f32) -> String {
         format!("{value:.0}")
     };
     decimal(text + if french() { " %" } else { "%" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn units() {
+        let plain = |text: String| text.replace(',', ".").replace('o', "B");
+        assert_eq!(plain(bytes(7.0 * 1024.0 * 1024.0 * 1024.0)), "7.00 GB");
+        assert_eq!(plain(volume(7_510_000_000)), "7.51 GB");
+        assert_eq!(plain(volume(200 << 20)), "210 MB");
+    }
 }

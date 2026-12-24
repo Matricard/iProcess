@@ -15,6 +15,7 @@ pub enum Page {
     #[default]
     Processes,
     Performance,
+    History,
 }
 
 /// The app's graph and its name, centered in `bar`.
@@ -53,6 +54,7 @@ pub fn show(ui: &mut Ui, rail: Rect, current: Page) -> Option<Page> {
     for (index, (page, name)) in [
         (Page::Processes, tr("Processes", "Processus")),
         (Page::Performance, tr("Performance", "Performances")),
+        (Page::History, tr("History", "Historique")),
     ]
     .into_iter()
     .enumerate()
@@ -86,6 +88,7 @@ pub fn show(ui: &mut Ui, rail: Rect, current: Page) -> Option<Page> {
         match page {
             Page::Processes => list_glyph(p, rect.center(), ink),
             Page::Performance => chart_glyph(p, rect.center(), ink),
+            Page::History => clock_glyph(p, rect.center(), ink),
         }
     }
     picked
@@ -113,4 +116,15 @@ fn chart_glyph(p: &Painter, c: Pos2, ink: Color32) {
     };
     line(&[(-8.0, -7.5), (-8.0, 7.5), (8.0, 7.5)]);
     line(&[(-4.0, 2.5), (-0.5, -2.0), (2.5, 1.0), (7.5, -5.5)]);
+}
+
+fn clock_glyph(p: &Painter, c: Pos2, ink: Color32) {
+    let stroke = Stroke::new(1.75, ink);
+    p.circle_stroke(c, 8.0, stroke);
+    p.line(
+        [(0.0, -4.5), (0.0, 0.5), (3.5, 2.5)]
+            .map(|(x, y)| c + vec2(x, y))
+            .to_vec(),
+        stroke,
+    );
 }

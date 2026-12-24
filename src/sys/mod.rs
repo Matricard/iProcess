@@ -7,10 +7,13 @@ mod iokit;
 pub mod kill;
 pub mod machine;
 pub mod process;
+pub mod traffic;
 
 use host::{Host, Memory};
 use process::{Process, ProcessReader};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use traffic::Traffic;
 
 /// One reading of the whole machine.
 #[derive(Clone, Default)]
@@ -27,6 +30,9 @@ pub struct Sample {
     /// Startup disk, in bytes: free, total.
     pub disk_space: (u64, u64),
     pub threads: u32,
+    /// Bytes written to all drives since the Mac started.
+    pub written: u64,
+    pub traffic: Traffic,
     pub processes: Vec<Process>,
 }
 
@@ -43,6 +49,7 @@ pub struct Sampler {
     host: Host,
     processes: ProcessReader,
     previous: Option<Totals>,
+    traffic: Arc<Mutex<Traffic>>,
 }
 
 impl Sampler {
@@ -53,6 +60,7 @@ impl Sampler {
             host,
             processes: ProcessReader::new(cores),
             previous: None,
+            traffic: traffic::watch(),
         }
     }
 
@@ -82,6 +90,8 @@ impl Sampler {
             network: network_rate,
             disk_space: host::disk_space(),
             threads: self.host.threads(),
+            written: disk.1,
+            traffic: self.traffic.lock().unwrap().clone(),
             processes,
         }
     }
