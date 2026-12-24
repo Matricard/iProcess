@@ -7,6 +7,10 @@ use std::os::raw::{c_char, c_int, c_void};
 
 pub const RUSAGE_INFO_V6: c_int = 6;
 pub const PROC_PIDT_SHORTBSDINFO: c_int = 13;
+/// Any region, with its page counts.
+pub const PROC_PIDREGIONPATHINFO: c_int = 8;
+/// Next region that maps a file, without page counts.
+pub const PROC_PIDREGIONPATHINFO2: c_int = 22;
 
 /// `struct rusage_info_v6` from `<sys/resource.h>`.
 #[repr(C)]
@@ -73,6 +77,23 @@ pub struct BsdShortInfo {
 
 const _: () = assert!(size_of::<BsdShortInfo>() == 64);
 
+/// `struct proc_regionwithpathinfo` from `<sys/proc_info.h>`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RegionWithPath {
+    pub protection: [u32; 4],
+    pub offset: u64,
+    pub usage: [u32; 3],
+    pub pages_resident: u32,
+    pub counts: [u32; 10],
+    pub address: u64,
+    pub size: u64,
+    pub vnode: [u64; 19],
+    pub path: [c_char; 1024],
+}
+
+const _: () = assert!(size_of::<RegionWithPath>() == 1272);
+
 /// Leading part of `struct vm_statistics64`. The kernel copies only as many
 /// words as we ask for, so newer trailing fields can be left out.
 #[repr(C)]
@@ -115,6 +136,8 @@ pub const PROCESSOR_CPU_LOAD_INFO: c_int = 2;
 pub const PROCESSOR_SET_LOAD_INFO: c_int = 4;
 
 unsafe extern "C" {
+    #[link_name = "vm_page_shift"]
+    pub static VM_PAGE_SHIFT: c_int;
     pub fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut c_void) -> c_int;
     pub fn mach_timebase_info(info: *mut MachTimebase) -> c_int;
     pub fn mach_host_self() -> u32;

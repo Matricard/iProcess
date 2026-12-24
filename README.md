@@ -14,6 +14,8 @@ The interface is in English, or in French when macOS is.
   added up. Open the line to see each process.
 - **Shows real memory.** RAM, compressed, swapped and GPU memory together: the
   *physical footprint*, the figure macOS itself uses to judge a process.
+- **Finds AI models.** A model loaded by llama.cpp or Ollama gets its own line,
+  with the memory its file takes on the GPU, which macOS counts under no name.
 - **Splits unified memory honestly.** Apps, system, compressed, cache and free
   always add up to the memory in your Mac. Cache is shown apart, since macOS
   gives it back on demand.

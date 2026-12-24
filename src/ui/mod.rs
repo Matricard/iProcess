@@ -48,6 +48,7 @@ struct Target {
     keys: Vec<ProcKey>,
     memory: u64,
     is_app: bool,
+    is_model: bool,
 }
 
 struct Pending {
@@ -343,6 +344,10 @@ impl App {
                     "It can still ask about unsaved work.",
                     "L’app pourra encore te proposer d’enregistrer ton travail.",
                 ),
+                Method::Quit if target.is_model => tr(
+                    "The model leaves memory. The app that loaded it may load it again.",
+                    "Le modèle quitte la mémoire. L’app qui l’a chargé peut le recharger.",
+                ),
                 Method::Quit => tr(
                     "It is asked to stop cleanly. macOS restarts some background processes by itself.",
                     "Il s’arrêtera proprement. macOS relance lui-même certains processus d’arrière-plan.",
@@ -408,6 +413,7 @@ fn target(model: &Model, item: Item) -> Option<Target> {
         keys,
         memory: process.memory,
         is_app: group.kind == Kind::App && process.key == group.key,
+        is_model: process.model.is_some(),
     })
 }
 

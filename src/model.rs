@@ -193,8 +193,11 @@ fn group(processes: &[Process], running: &HashMap<i32, String>) -> Vec<Group> {
     let by_pid: HashMap<i32, &Process> = processes.iter().map(|p| (p.key.pid, p)).collect();
     let mut members: HashMap<i32, Vec<Process>> = HashMap::new();
     for process in processes {
-        // A Dock app stands on its own, even when another app launched it.
-        let own = running.contains_key(&process.key.pid) || !by_pid.contains_key(&process.leader);
+        // A Dock app stands on its own, even when another app launched it. So
+        // does an AI model, so that it can be seen and closed by itself.
+        let own = running.contains_key(&process.key.pid)
+            || process.model.is_some()
+            || !by_pid.contains_key(&process.leader);
         let leader = if own { process.key.pid } else { process.leader };
         members.entry(leader).or_default().push(process.clone());
     }
@@ -207,10 +210,16 @@ fn group(processes: &[Process], running: &HashMap<i32, String>) -> Vec<Group> {
             let bundle_name = bundle
                 .and_then(|b| b.rsplit('/').next())
                 .map(|n| n.trim_end_matches(".app").to_owned());
+            let model_name = main
+                .model
+                .as_ref()
+                .filter(|m| !m.name.is_empty())
+                .map(|m| format!("{} · {}", m.name, main.name));
             let name = running
                 .get(&pid)
                 .filter(|n| !n.is_empty())
                 .cloned()
+                .or(model_name)
                 .or(bundle_name)
                 .unwrap_or_else(|| main.name.clone());
             let kind = if running.contains_key(&pid) {
@@ -298,6 +307,26 @@ mod tests {
             path: path.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_model_is_not_hidden_in_the_app_that_loaded_it() {
+        let mut server = process(2, 1, 20, "/opt/llama-server");
+        server.model = Some(crate::sys::models::Loaded {
+            name: "Qwen".into(),
+            memory: 18,
+        });
+        let terminal = process(
+            1,
+            1,
+            5,
+            "/Applications/Terminal.app/Contents/MacOS/Terminal",
+        );
+        let groups = group(&[terminal, server], &HashMap::new());
+        let find = |pid| groups.iter().find(|g| g.key.pid == pid).unwrap();
+        assert_eq!(find(1).total.memory, 5);
+        assert_eq!(find(2).total.memory, 20);
+        assert_eq!(find(2).name, "Qwen · llama-server");
     }
 
     #[test]

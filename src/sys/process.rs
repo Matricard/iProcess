@@ -5,13 +5,15 @@
 //! rights to read them, so iProcess itself never needs an administrator password.
 
 use super::ffi::*;
+use super::models::{self, Loaded};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
 use std::mem::{size_of, zeroed};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-/// `top` costs about 0.25 s of CPU per run, so it runs rarely.
+/// `top` costs about 0.25 s of CPU per run, and measuring a large model about
+/// 0.1 s, so both happen rarely.
 const TOP_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Identifies a process even if macOS reuses its PID.
@@ -31,8 +33,11 @@ pub struct Process {
     pub path: String,
     /// Belongs to the current user, so it can be closed.
     pub mine: bool,
-    /// Physical footprint: resident + compressed + swapped + GPU memory.
+    /// Physical footprint: resident + compressed + swapped + GPU memory, plus
+    /// the AI model it has mapped.
     pub memory: u64,
+    /// AI model it holds in memory. Its name can be empty.
+    pub model: Option<Loaded>,
     /// Share of the whole machine, 0..=1.
     pub cpu: f32,
     pub gpu: f32,
@@ -69,6 +74,7 @@ pub struct ProcessReader {
     previous: HashMap<ProcKey, Counters>,
     previous_at: Option<Instant>,
     top: HashMap<i32, u64>,
+    models: HashMap<ProcKey, Loaded>,
     top_at: Option<Instant>,
 }
 
@@ -93,12 +99,15 @@ impl ProcessReader {
             previous: HashMap::new(),
             previous_at: None,
             top: HashMap::new(),
+            models: HashMap::new(),
             top_at: None,
         }
     }
 
     pub fn read(&mut self, gpu_time: &HashMap<i32, u64>) -> Vec<Process> {
-        if self.top_at.is_none_or(|at| at.elapsed() >= TOP_INTERVAL) {
+        let refresh = self.top_at.is_none_or(|at| at.elapsed() >= TOP_INTERVAL);
+        if refresh {
+            self.models.clear();
             self.top = read_top();
             self.top_at = Some(Instant::now());
         }
@@ -138,7 +147,18 @@ impl ProcessReader {
                 ..Default::default()
             };
             if let Some(u) = usage {
-                process.memory = u.phys_footprint;
+                // A model shows as GPU use or as memory the footprint leaves out.
+                let suspect = current.gpu_ns > 0
+                    || u.resident_size > u.phys_footprint.saturating_add(256 << 20);
+                if refresh
+                    && suspect
+                    && let Some(model) = models::loaded(pid)
+                {
+                    self.models.insert(key, model);
+                }
+                process.model = self.models.get(&key).cloned();
+                let mapped = process.model.as_ref().map_or(0, |m| m.memory);
+                process.memory = u.phys_footprint + mapped;
                 current.cpu_ns = ((u.user_time + u.system_time) as f64 * self.timebase) as u64;
                 process.written = u.diskio_byteswritten;
                 current.disk = u.diskio_bytesread + u.diskio_byteswritten;

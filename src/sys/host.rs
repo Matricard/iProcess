@@ -81,6 +81,23 @@ impl Memory {
         self.apps + self.system + self.compressed
     }
 
+    /// Counts loaded AI models as used by apps. macOS counts their pages with
+    /// its own while the GPU holds them, and as cache when the model rests.
+    pub fn claim_models(&mut self, models: u64, on_gpu: u64) {
+        let (first, second) = if on_gpu >= models / 2 {
+            (&mut self.system, &mut self.cache)
+        } else {
+            (&mut self.cache, &mut self.system)
+        };
+        let mut left = models;
+        for part in [first, second] {
+            let taken = left.min(*part);
+            *part -= taken;
+            left -= taken;
+        }
+        self.apps += models - left;
+    }
+
     fn from_pages(total: u64, page: u64, vm: &VmStatistics64) -> Self {
         let bytes = |pages: u64| pages * page;
         let purgeable = u64::from(vm.purgeable_count).min(vm.internal_page_count.into());
@@ -268,6 +285,29 @@ fn is_physical(index: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn models_belong_to_apps() {
+        let memory = Memory {
+            apps: 5,
+            system: 24,
+            cache: 3,
+            ..Default::default()
+        };
+        let parts = |m: Memory| (m.apps, m.system, m.cache);
+        let mut busy = memory;
+        busy.claim_models(20, 21);
+        assert_eq!(parts(busy), (25, 4, 3));
+        let mut resting = Memory {
+            system: 4,
+            cache: 23,
+            ..memory
+        };
+        resting.claim_models(20, 1);
+        assert_eq!(parts(resting), (25, 4, 3));
+        resting.claim_models(100, 0);
+        assert_eq!(parts(resting), (32, 0, 0));
+    }
 
     #[test]
     fn memory_parts_add_up_to_total() {

@@ -6,6 +6,7 @@ pub mod host;
 mod iokit;
 pub mod kill;
 pub mod machine;
+pub mod models;
 pub mod process;
 pub mod traffic;
 
@@ -81,8 +82,11 @@ impl Sampler {
             network_rate = rate(network, old_network);
         }
         self.previous = Some((now, disk, network));
+        let mut memory = self.host.memory();
+        let models = processes.iter().filter_map(|p| p.model.as_ref());
+        memory.claim_models(models.map(|m| m.memory).sum(), gpu.memory);
         Sample {
-            memory: self.host.memory(),
+            memory,
             gpu_memory: gpu.memory,
             cores: self.host.cores(),
             gpu: gpu.utilization,
