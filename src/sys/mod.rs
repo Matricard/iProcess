@@ -5,6 +5,7 @@ mod ffi;
 pub mod host;
 mod iokit;
 pub mod kill;
+pub mod machine;
 pub mod process;
 
 use host::{Host, Memory};
@@ -23,6 +24,9 @@ pub struct Sample {
     pub disk: (f32, f32),
     /// Bytes per second: received, sent.
     pub network: (f32, f32),
+    /// Startup disk, in bytes: free, total.
+    pub disk_space: (u64, u64),
+    pub threads: u32,
     pub processes: Vec<Process>,
 }
 
@@ -76,6 +80,8 @@ impl Sampler {
             gpu: gpu.utilization,
             disk: disk_rate,
             network: network_rate,
+            disk_space: host::disk_space(),
+            threads: self.host.threads(),
             processes,
         }
     }

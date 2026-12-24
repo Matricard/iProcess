@@ -1,8 +1,9 @@
 //! Machine overview: where the unified memory is, then CPU, GPU, disk, network.
 
 use super::paint::{Curve, curve};
+use super::performance::peak;
 use super::theme::{Palette, palette, regular, semibold};
-use crate::model::{INTERVAL, Model};
+use crate::model::{HISTORY, Model};
 use crate::sys::host::Pressure;
 use crate::text::{bytes, percent, rate, tr};
 use eframe::egui::{
@@ -11,8 +12,6 @@ use eframe::egui::{
 use std::collections::VecDeque;
 
 const HEIGHT: f32 = 128.0;
-/// Two minutes, so that a spike is easy to see.
-const SPAN: usize = 120 / INTERVAL;
 
 pub fn show(ui: &mut Ui, model: &Model) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
@@ -220,19 +219,11 @@ fn show_tiles(ui: &mut Ui, rect: Rect, model: &Model, colors: &Palette) {
     let s = &model.sample;
     let gap = vec2(24.0, 14.0);
     let size = (rect.size() - gap) / 2.0;
-    let peak = |series: &VecDeque<f32>| {
-        series
-            .iter()
-            .rev()
-            .take(SPAN)
-            .copied()
-            .fold(1024.0 * 1024.0, f32::max)
-    };
     let gpu = s.gpu.map_or("—".to_owned(), percent);
     type Tile<'a> = (&'a str, String, &'a VecDeque<f32>, f32, fn(f32) -> String);
     let tiles: [Tile; 4] = [
-        ("CPU", percent(s.cpu()), &model.machine.cpu, 1.0, percent),
-        ("GPU", gpu, &model.machine.gpu, 1.0, percent),
+        ("CPU", percent(s.cpu()), &model.cpu, 1.0, percent),
+        ("GPU", gpu, &model.gpu, 1.0, percent),
         (
             tr("Disk", "Disque"),
             rate(s.disk.0 + s.disk.1),
@@ -267,20 +258,14 @@ fn show_tiles(ui: &mut Ui, rect: Rect, model: &Model, colors: &Palette) {
             semibold(13.0),
             colors.ink,
         );
-        // Only the last two minutes: older samples would fall outside the tile.
-        let recent = series
-            .iter()
-            .skip(series.len().saturating_sub(SPAN))
-            .copied()
-            .collect();
         let plot = tile.with_min_y(tile.top() + 20.0);
         curve(
             ui,
             plot,
             colors,
             &Curve {
-                series: &recent,
-                span: SPAN,
+                series,
+                span: HISTORY,
                 max,
                 color: colors.blue,
                 format,

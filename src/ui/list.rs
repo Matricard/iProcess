@@ -4,7 +4,7 @@ use super::icons::Icons;
 use super::paint::{chevron, cross, right_text, text_in};
 use super::theme::{palette, regular, semibold};
 use crate::model::{Column, Group, Item, Kind, Model, compare};
-use crate::sys::kill::is_protected;
+use crate::sys::kill::{Method, is_protected};
 use crate::sys::process::Process;
 use crate::text::{bytes, percent, rate, tr};
 use eframe::egui::{
@@ -17,9 +17,8 @@ const ROW: f32 = 30.0;
 const CLOSE: f32 = 34.0;
 const MARGIN: f32 = 20.0;
 /// Columns after the name: which one, and how wide.
-const COLUMNS: [(Column, f32); 5] = [
+const COLUMNS: [(Column, f32); 4] = [
     (Column::Memory, 168.0),
-    (Column::Growth, 92.0),
     (Column::Cpu, 72.0),
     (Column::Gpu, 72.0),
     (Column::Disk, 92.0),
@@ -60,7 +59,6 @@ struct Row<'a> {
     process: &'a Process,
     group: &'a Group,
     child: bool,
-    growth: f32,
 }
 
 impl Row<'_> {
@@ -81,8 +79,13 @@ pub fn can_close(process: &Process) -> bool {
 }
 
 impl List {
-    /// Shows the list. Returns the item whose close button was used.
-    pub fn show(&mut self, ui: &mut Ui, model: &Model, icons: &mut Icons) -> Option<Item> {
+    /// Shows the list. Returns the item to close, and how.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        model: &Model,
+        icons: &mut Icons,
+    ) -> Option<(Item, Method)> {
         self.show_header(ui);
         let area = ui.available_rect_before_wrap();
         // Rows must not slide under a pointer that is about to click.
@@ -130,8 +133,8 @@ impl List {
             .id_salt("rows")
             .show_rows(ui, ROW, rows.len(), |ui, range| {
                 for row in &rows[range] {
-                    if self.show_row(ui, row, model, icons) {
-                        close = Some(row.item);
+                    if let Some(method) = self.show_row(ui, row, model, icons) {
+                        close = Some((row.item, method));
                     }
                 }
             });
@@ -151,7 +154,6 @@ impl List {
             process,
             group,
             child,
-            growth: model.growth(item),
         };
         let mut tops = Vec::new();
         for group in &model.groups {
@@ -190,21 +192,14 @@ impl List {
     }
 
     fn sort(&self, rows: &mut [Row], hold: bool) {
-        rows.sort_by(|a, b| {
-            compare(
-                self.column,
-                self.reversed,
-                (a.process, a.growth),
-                (b.process, b.growth),
-            )
-        });
+        rows.sort_by(|a, b| compare(self.column, self.reversed, a.process, b.process));
         if hold {
             rows.sort_by_key(|row| self.order.get(&row.item).copied().unwrap_or(usize::MAX));
         }
     }
 
     /// Returns the row to scroll to, and the item to close.
-    fn keyboard(&mut self, ui: &Ui, rows: &[Row]) -> (Option<usize>, Option<Item>) {
+    fn keyboard(&mut self, ui: &Ui, rows: &[Row]) -> (Option<usize>, Option<(Item, Method)>) {
         if ui.ctx().egui_wants_keyboard_input() {
             return (None, None);
         }
@@ -230,7 +225,7 @@ impl List {
             }
             let delete = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Backspace));
             if delete && can_close(row.process) {
-                close = Some(row.item);
+                close = Some((row.item, Method::Quit));
             }
         }
         if press(Key::Escape) {
@@ -296,8 +291,14 @@ impl List {
         ui.painter().hline(rect.x_range(), rect.bottom(), line);
     }
 
-    /// Returns true when the row's close button was clicked.
-    fn show_row(&mut self, ui: &mut Ui, row: &Row, model: &Model, icons: &mut Icons) -> bool {
+    /// Returns how to close the row's item, when asked to.
+    fn show_row(
+        &mut self,
+        ui: &mut Ui,
+        row: &Row,
+        model: &Model,
+        icons: &mut Icons,
+    ) -> Option<Method> {
         let colors = palette(ui);
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
         let id = egui::Id::unique(("row", row.item));
@@ -401,12 +402,8 @@ impl List {
         };
         right_text(p, cell.right(), y, &bytes(process.memory as f32), font, ink);
 
+        // Whatever would round to nothing is a plain, quieter 0.
         let values = [
-            // Below 5 MB it is only noise.
-            (row.growth.abs() >= 5.0 * 1048576.0).then(|| {
-                let sign = if row.growth > 0.0 { "+" } else { "−" };
-                format!("{sign}{}", bytes(row.growth))
-            }),
             (process.cpu >= 0.0005).then(|| percent(process.cpu)),
             (process.gpu >= 0.0005).then(|| percent(process.gpu)),
             (process.disk >= 1024.0).then(|| rate(process.disk)),
@@ -414,12 +411,26 @@ impl List {
         for (cell, value) in cells[1..].iter().zip(values) {
             let (text, ink) = value
                 .as_deref()
-                .map_or(("–", colors.ink_3), |v| (v, colors.ink));
+                .map_or(("0", colors.ink_3), |v| (v, colors.ink));
             right_text(p, cell.right(), y, text, regular(13.0), ink);
         }
 
-        if !(hovered || selected) || !can_close(process) {
-            return false;
+        if !can_close(process) {
+            return None;
+        }
+        let mut action = None;
+        response.context_menu(|ui| {
+            if ui.button(tr("Quit", "Quitter")).clicked() {
+                action = Some(Method::Quit);
+                ui.close();
+            }
+            if ui.button(tr("Force quit…", "Forcer à quitter…")).clicked() {
+                action = Some(Method::Force);
+                ui.close();
+            }
+        });
+        if !(hovered || selected) {
+            return action;
         }
         let center = pos2(rect.right() - MARGIN - 8.0, y);
         let hit = Rect::from_center_size(center, vec2(24.0, 24.0));
@@ -435,7 +446,10 @@ impl List {
             colors.ink_2
         };
         cross(ui.painter(), center, 4.0, ink);
-        button.on_hover_text(tr("Quit", "Quitter")).clicked()
+        if button.on_hover_text(tr("Quit", "Quitter")).clicked() {
+            action = Some(Method::Quit);
+        }
+        action
     }
 }
 
@@ -461,13 +475,6 @@ fn title(column: Column) -> (&'static str, &'static str) {
             tr(
                 "Everything the app costs: RAM, compressed, swapped and GPU memory.",
                 "Tout ce que l’app coûte : RAM, compressé, swap et mémoire GPU.",
-            ),
-        ),
-        Column::Growth => (
-            tr("Last 5 min", "Sur 5 min"),
-            tr(
-                "Memory gained or lost in the last 5 minutes. Growth that never stops is a leak.",
-                "Mémoire prise ou rendue depuis 5 minutes. Une hausse qui ne s’arrête pas est une fuite.",
             ),
         ),
         Column::Cpu => (

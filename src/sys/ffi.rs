@@ -112,6 +112,7 @@ pub struct MachTimebase {
 
 pub const HOST_VM_INFO64: c_int = 4;
 pub const PROCESSOR_CPU_LOAD_INFO: c_int = 2;
+pub const PROCESSOR_SET_LOAD_INFO: c_int = 4;
 
 unsafe extern "C" {
     pub fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut c_void) -> c_int;
@@ -126,6 +127,14 @@ unsafe extern "C" {
         info: *mut *mut u32,
         info_count: *mut u32,
     ) -> c_int;
+    pub fn processor_set_default(host: u32, set: *mut u32) -> c_int;
+    pub fn processor_set_statistics(
+        set: u32,
+        flavor: c_int,
+        info: *mut u32,
+        count: *mut u32,
+    ) -> c_int;
+    pub fn mach_port_deallocate(task: u32, name: u32) -> c_int;
     pub static mach_task_self_: u32;
     pub fn vm_deallocate(task: u32, address: usize, size: usize) -> c_int;
 }

@@ -46,44 +46,59 @@ pub struct Curve<'a> {
     pub format: fn(f32) -> String,
 }
 
-/// Area curve, newest value at the right edge, with a crosshair on hover.
+impl Curve<'_> {
+    fn step(&self, rect: Rect) -> f32 {
+        rect.width() / (self.span - 1) as f32
+    }
+
+    /// Newest value at the right edge.
+    pub fn at(&self, rect: Rect, index: usize) -> Pos2 {
+        let back = (self.series.len() - 1 - index) as f32;
+        let share = (self.series[index] / self.max.max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
+        pos2(
+            rect.right() - back * self.step(rect),
+            rect.bottom() - 1.0 - share * (rect.height() - 3.0),
+        )
+    }
+
+    pub fn points(&self, rect: Rect) -> Vec<Pos2> {
+        (0..self.series.len()).map(|i| self.at(rect, i)).collect()
+    }
+}
+
+/// Line over a light wash of the same color.
+pub fn area(p: &Painter, rect: Rect, curve: &Curve) {
+    let points = curve.points(rect);
+    if points.len() < 2 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    let wash = curve.color.gamma_multiply(0.18);
+    for point in &points {
+        mesh.colored_vertex(*point, wash);
+        mesh.colored_vertex(pos2(point.x, rect.bottom()), wash);
+    }
+    for i in 0..points.len() as u32 - 1 {
+        mesh.add_triangle(2 * i, 2 * i + 1, 2 * i + 2);
+        mesh.add_triangle(2 * i + 1, 2 * i + 2, 2 * i + 3);
+    }
+    p.add(Shape::mesh(mesh));
+    p.line(points, Stroke::new(1.75, curve.color));
+}
+
+/// Area with its baseline, and a crosshair on hover.
 pub fn curve(ui: &mut Ui, rect: Rect, colors: &Palette, curve: &Curve) -> Response {
     let response = ui.allocate_rect(rect, Sense::hover());
     let p = ui.painter();
-    let step = rect.width() / (curve.span - 1) as f32;
     let count = curve.series.len();
-    let at = |index: usize, value: f32| {
-        let x = rect.right() - (count - 1 - index) as f32 * step;
-        let share = (value / curve.max.max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
-        pos2(x, rect.bottom() - 1.0 - share * (rect.height() - 3.0))
-    };
     p.hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, colors.line));
-    let points: Vec<Pos2> = curve
-        .series
-        .iter()
-        .enumerate()
-        .map(|(i, v)| at(i, *v))
-        .collect();
-    if points.len() > 1 {
-        let mut mesh = egui::Mesh::default();
-        let wash = curve.color.gamma_multiply(0.13);
-        for point in &points {
-            mesh.colored_vertex(*point, wash);
-            mesh.colored_vertex(pos2(point.x, rect.bottom()), wash);
-        }
-        for i in 0..points.len() as u32 - 1 {
-            mesh.add_triangle(2 * i, 2 * i + 1, 2 * i + 2);
-            mesh.add_triangle(2 * i + 1, 2 * i + 2, 2 * i + 3);
-        }
-        p.add(Shape::mesh(mesh));
-        p.line(points.clone(), Stroke::new(1.75, curve.color));
-    }
+    area(p, rect, curve);
     if let Some(pointer) = response.hover_pos()
         && count > 0
     {
-        let back = ((rect.right() - pointer.x) / step).round() as usize;
+        let back = ((rect.right() - pointer.x) / curve.step(rect)).round() as usize;
         let index = (count - 1).saturating_sub(back);
-        let point = at(index, curve.series[index]);
+        let point = curve.at(rect, index);
         p.vline(point.x, rect.y_range(), Stroke::new(1.0, colors.ink_3));
         p.circle(point, 4.0, curve.color, Stroke::new(2.0, colors.surface));
         let ago = (count - 1 - index) * crate::model::INTERVAL;

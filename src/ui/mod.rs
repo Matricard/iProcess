@@ -1,29 +1,37 @@
 //! The window.
 
-mod detail;
 mod header;
 mod icons;
 mod list;
 mod paint;
+mod performance;
+mod rail;
 mod theme;
 
 use crate::model::{self, Group, Item, Kind, Model};
 use crate::sys::kill::{self, Method};
+use crate::sys::machine::Machine;
 use crate::sys::process::{ProcKey, Process};
 use crate::sys::{Sampler, apps};
 use crate::text::{bytes, tr};
 use eframe::egui::{
-    self, Align, CentralPanel, Frame, Key, Layout, Margin, Modifiers, Panel, Rangef, RichText,
-    Sense, Ui, ViewportCommand, vec2,
+    self, Align, CentralPanel, CornerRadius, Frame, Key, Layout, Margin, Modifiers, Panel, Rangef,
+    Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, ViewportCommand, vec2,
 };
 use icons::Icons;
 use list::List;
+use performance::Timeline;
+use rail::Page;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long an app gets to quit before we offer to force it.
 const PATIENCE: Duration = Duration::from_secs(5);
-const TITLE_BAR: f32 = 46.0;
+const TITLE_BAR: f32 = 44.0;
+const RAIL: f32 = 54.0;
+/// Frame left visible to the right of the panel and below it.
+const EDGE: f32 = 8.0;
+const CORNER: u8 = 16;
 
 /// Something the user asked to close.
 #[derive(Clone)]
@@ -49,6 +57,9 @@ struct Notice {
 
 pub struct App {
     model: Arc<Mutex<Model>>,
+    machine: Machine,
+    page: Page,
+    timeline: Timeline,
     list: List,
     icons: Icons,
     confirm: Option<(Target, Method)>,
@@ -60,8 +71,10 @@ pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("iProcess")
+            // Empty: keeps the bundle's own icon instead of egui's.
+            .with_icon(egui::IconData::default())
             .with_inner_size([1120.0, 760.0])
-            .with_min_inner_size([940.0, 520.0])
+            .with_min_inner_size([940.0, 600.0])
             .with_fullsize_content_view(true)
             .with_title_shown(false)
             .with_titlebar_shown(false),
@@ -112,6 +125,9 @@ impl App {
         });
         Self {
             model,
+            machine: Machine::read(),
+            page: Page::default(),
+            timeline: Timeline::default(),
             list: List::default(),
             icons: Icons::default(),
             confirm: None,
@@ -131,8 +147,13 @@ impl App {
             ui.ctx()
                 .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
         }
+        rail::title(ui, rect);
+    }
+
+    /// Filters, grouping and search.
+    fn toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal_centered(|ui| {
-            ui.add_space(72.0);
+            let colors = theme::palette(ui);
             ui.spacing_mut().item_spacing.x = 2.0;
             for (kind, label) in [
                 (None, tr("All", "Tout")),
@@ -141,20 +162,20 @@ impl App {
                 (Some(Kind::System), tr("System", "Système")),
             ] {
                 let active = self.list.filter == kind;
-                let colors = theme::palette(ui);
-                let text =
-                    RichText::new(label).color(if active { colors.ink } else { colors.ink_2 });
-                let button = egui::Button::new(text).selected(active).fill(if active {
-                    colors.selected
+                let (ink, fill) = if active {
+                    (colors.ink, colors.raised)
                 } else {
-                    egui::Color32::TRANSPARENT
-                });
+                    (colors.ink_2, egui::Color32::TRANSPARENT)
+                };
+                let button = egui::Button::new(RichText::new(label).color(ink))
+                    .selected(active)
+                    .corner_radius(8)
+                    .fill(fill);
                 if ui.add(button).clicked() {
                     self.list.filter = kind;
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(8.0);
                 let search = egui::TextEdit::singleline(&mut self.list.search)
                     .hint_text(tr("Name or PID", "Nom ou PID"))
                     .margin(Margin::symmetric(10, 5))
@@ -376,64 +397,87 @@ impl eframe::App for App {
         let shared = self.model.clone();
         let model = shared.lock().unwrap();
         let colors = theme::palette(ui);
-        let base = Frame::new().fill(colors.surface);
         let mut request = None;
 
         // While a question is open, the keyboard belongs to it.
         self.show_confirm(&ctx);
 
-        Panel::top("title")
-            .exact_size(TITLE_BAR)
-            .frame(base.inner_margin(Margin::symmetric(12, 0)))
-            .show_separator_line(false)
-            .show(ui, |ui| self.title_bar(ui));
-        Panel::top("machine")
-            .frame(base.inner_margin(Margin {
-                left: 20,
-                right: 20,
-                top: 8,
-                bottom: 18,
-            }))
-            .show(ui, |ui| header::show(ui, &model));
+        // A dark frame holds the title and the rail; the content sits in a
+        // rounded panel inside it.
+        let window = ui.max_rect();
+        ui.painter().rect_filled(window, 0.0, colors.shell);
+        let (top, below) = window.split_top_bottom_at_y(window.top() + TITLE_BAR);
+        let (left, right) = below.split_left_right_at_x(window.left() + RAIL);
+        let panel = Rect::from_min_max(right.min, right.max - vec2(EDGE, EDGE));
+        ui.scope_builder(UiBuilder::new().max_rect(top), |ui| self.title_bar(ui));
+        if let Some(page) = rail::show(ui, left, self.page) {
+            self.page = page;
+        }
+        ui.painter().rect(
+            panel,
+            CORNER,
+            colors.surface,
+            Stroke::new(1.0, colors.line),
+            StrokeKind::Inside,
+        );
+        let inside = UiBuilder::new().max_rect(panel.shrink(1.0));
+        let ui = &mut ui.new_child(inside);
+        ui.set_clip_rect(panel.shrink(1.0));
+        let base = Frame::new();
+
+        if self.page == Page::Processes {
+            Panel::top("machine")
+                .frame(base.inner_margin(Margin {
+                    left: 20,
+                    right: 20,
+                    top: 18,
+                    bottom: 18,
+                }))
+                .show(ui, |ui| header::show(ui, &model));
+            Panel::top("toolbar")
+                .exact_size(44.0)
+                .frame(base.inner_margin(Margin {
+                    left: 12,
+                    right: 20,
+                    ..Margin::ZERO
+                }))
+                .show_separator_line(false)
+                .show(ui, |ui| self.toolbar(ui));
+        }
         if self.notice.is_some() {
             Panel::bottom("notice")
                 .exact_size(44.0)
                 .frame(
                     base.fill(colors.raised)
+                        .corner_radius(CornerRadius {
+                            sw: CORNER - 1,
+                            se: CORNER - 1,
+                            ..CornerRadius::ZERO
+                        })
                         .inner_margin(Margin::symmetric(20, 0)),
                 )
                 .show(ui, |ui| self.show_notice(ui));
         }
-        let selected = self.list.selected;
-        if let Some(item) = selected {
-            match find(&model, item) {
-                None => self.list.selected = None,
-                Some((group, process)) => {
-                    let panel = Panel::right("detail")
-                        .exact_size(292.0)
-                        .frame(base.inner_margin(Margin {
-                            left: 18,
-                            right: 18,
-                            top: 16,
-                            bottom: 0,
-                        }));
-                    let action = panel
-                        .show(ui, |ui| {
-                            detail::show(ui, &model, item, group, process, &mut self.icons)
-                        })
-                        .inner;
-                    request = action.map(|method| (item, method));
-                }
-            }
+        if self
+            .list
+            .selected
+            .is_some_and(|item| find(&model, item).is_none())
+        {
+            self.list.selected = None;
         }
         CentralPanel::default().frame(base).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
             if self.confirm.is_some() {
                 ui.disable();
             }
-            if let Some(item) = self.list.show(ui, &model, &mut self.icons) {
-                request = Some((item, Method::Quit));
-            }
+            request = match self.page {
+                Page::Processes => {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                    self.list.show(ui, &model, &mut self.icons)
+                }
+                Page::Performance => self
+                    .timeline
+                    .show(ui, &model, &self.machine, &mut self.icons),
+            };
         });
 
         if let Some((item, method)) = request

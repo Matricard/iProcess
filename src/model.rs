@@ -10,8 +10,8 @@ use std::collections::{HashMap, VecDeque};
 /// keep iProcess itself near the top of its own list.
 pub const INTERVAL: usize = 2;
 
-/// Samples kept per curve: five minutes.
-pub const HISTORY: usize = 300 / INTERVAL;
+/// Samples kept per curve: two minutes, so that a spike is easy to see.
+pub const HISTORY: usize = 120 / INTERVAL;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -34,37 +34,90 @@ pub struct Group {
     pub members: Vec<Process>,
 }
 
-#[derive(Clone, Default)]
-pub struct Track {
-    pub memory: VecDeque<f32>,
-    pub cpu: VecDeque<f32>,
-    pub gpu: VecDeque<f32>,
+/// Recent values, oldest first.
+pub type Series = VecDeque<f32>;
+
+fn push<T>(series: &mut VecDeque<T>, value: T) {
+    if series.len() == HISTORY {
+        series.pop_front();
+    }
+    series.push_back(value);
 }
 
-impl Track {
-    fn push(&mut self, memory: f32, cpu: f32, gpu: f32) {
-        for (series, value) in [
-            (&mut self.memory, memory),
-            (&mut self.cpu, cpu),
-            (&mut self.gpu, gpu),
-        ] {
-            if series.len() == HISTORY {
-                series.pop_front();
-            }
-            series.push_back(value);
+/// What an app can use too much of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Resource {
+    #[default]
+    Cpu,
+    Gpu,
+    Memory,
+    Disk,
+}
+
+impl Resource {
+    pub const ALL: [Self; 4] = [Self::Cpu, Self::Gpu, Self::Memory, Self::Disk];
+
+    fn of(self, process: &Process) -> f32 {
+        match self {
+            Self::Cpu => process.cpu,
+            Self::Gpu => process.gpu,
+            Self::Memory => process.memory as f32,
+            Self::Disk => process.disk,
         }
     }
 
-    /// Memory gained or lost over the recorded period, in bytes.
-    pub fn growth(&self) -> f32 {
-        match (self.memory.front(), self.memory.back()) {
-            (Some(first), Some(last)) => last - first,
-            _ => 0.0,
+    /// Anything smaller would be displayed as nothing.
+    fn least(self) -> f32 {
+        match self {
+            Self::Cpu | Self::Gpu => 0.0005,
+            Self::Memory | Self::Disk => 1024.0,
         }
     }
 }
 
-/// History key. A group and its main process share a PID but not a curve.
+/// An app among the largest users of a resource at some moment. It keeps its
+/// own name, since the app may be gone when the user looks.
+#[derive(Clone, Debug)]
+pub struct Culprit {
+    pub key: ProcKey,
+    pub name: String,
+    pub path: String,
+    pub processes: usize,
+    pub value: f32,
+}
+
+/// What the curves alone cannot tell about one sample.
+pub struct Moment {
+    /// Counts up, so a moment can be followed while it gets older.
+    pub id: u64,
+    /// Bytes used by apps, by the system, and by compressed memory.
+    pub memory: [f32; 3],
+    /// Largest first, in the order of `Resource::ALL`.
+    pub top: [Vec<Culprit>; 4],
+}
+
+const CULPRITS: usize = 5;
+
+fn culprits(groups: &[Group], resource: Resource) -> Vec<Culprit> {
+    let mut users: Vec<(f32, &Group)> = groups
+        .iter()
+        .map(|g| (resource.of(&g.total), g))
+        .filter(|(value, _)| *value >= resource.least())
+        .collect();
+    users.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.key.cmp(&b.1.key)));
+    let largest = users.into_iter().take(CULPRITS);
+    largest
+        .map(|(value, group)| Culprit {
+            key: group.key,
+            name: group.name.clone(),
+            path: group.path.clone(),
+            processes: group.members.len(),
+            value,
+        })
+        .collect()
+}
+
+/// A line of the list. A group and its main process share a PID.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Item {
     Group(ProcKey),
@@ -77,10 +130,12 @@ pub struct Model {
     pub groups: Vec<Group>,
     /// Memory of the largest group, the scale of the bars in the list.
     pub largest: u64,
-    pub tracks: HashMap<Item, Track>,
-    pub machine: Track,
-    pub disk: VecDeque<f32>,
-    pub network: VecDeque<f32>,
+    pub cpu: Series,
+    pub gpu: Series,
+    /// One for each value of the curves.
+    pub moments: VecDeque<Moment>,
+    pub disk: Series,
+    pub network: Series,
 }
 
 impl Model {
@@ -92,38 +147,18 @@ impl Model {
             .map(|g| g.total.memory)
             .max()
             .unwrap_or(0);
-        self.machine.push(
-            sample.memory.used() as f32,
-            sample.cpu(),
-            sample.gpu.unwrap_or(0.0),
-        );
-        for (series, value) in [
-            (&mut self.disk, sample.disk.0 + sample.disk.1),
-            (&mut self.network, sample.network.0 + sample.network.1),
-        ] {
-            if series.len() == HISTORY {
-                series.pop_front();
-            }
-            series.push_back(value);
-        }
-
-        let mut old = std::mem::take(&mut self.tracks);
-        let mut record = |item: Item, p: &Process| {
-            let mut track = old.remove(&item).unwrap_or_default();
-            track.push(p.memory as f32, p.cpu, p.gpu);
-            self.tracks.insert(item, track);
+        push(&mut self.cpu, sample.cpu());
+        push(&mut self.gpu, sample.gpu.unwrap_or(0.0));
+        let memory = &sample.memory;
+        let moment = Moment {
+            id: self.moments.back().map_or(0, |m| m.id + 1),
+            memory: [memory.apps, memory.system, memory.compressed].map(|part| part as f32),
+            top: Resource::ALL.map(|resource| culprits(&self.groups, resource)),
         };
-        for group in &self.groups {
-            record(Item::Group(group.key), &group.total);
-            for process in &group.members {
-                record(Item::Process(process.key), process);
-            }
-        }
+        push(&mut self.moments, moment);
+        push(&mut self.disk, sample.disk.0 + sample.disk.1);
+        push(&mut self.network, sample.network.0 + sample.network.1);
         self.sample = sample;
-    }
-
-    pub fn growth(&self, item: Item) -> f32 {
-        self.tracks.get(&item).map_or(0.0, Track::growth)
     }
 }
 
@@ -163,12 +198,9 @@ fn group(processes: &[Process], running: &HashMap<i32, String>) -> Vec<Group> {
                 ..main.clone()
             };
             total.memory = members.iter().map(|p| p.memory).sum();
-            total.resident = members.iter().map(|p| p.resident).sum();
-            total.neural = members.iter().map(|p| p.neural).sum();
             total.cpu = members.iter().map(|p| p.cpu).sum();
             total.gpu = members.iter().map(|p| p.gpu).sum();
             total.disk = members.iter().map(|p| p.disk).sum();
-            total.watts = members.iter().map(|p| p.watts).sum();
             let path = bundle.unwrap_or(&main.path).to_owned();
             Group {
                 key: main.key,
@@ -198,7 +230,6 @@ fn is_system_path(path: &str) -> bool {
 pub enum Column {
     Name,
     Memory,
-    Growth,
     Cpu,
     Gpu,
     Disk,
@@ -206,21 +237,17 @@ pub enum Column {
 
 /// Order for `a` before `b`. Numbers go largest first, names from A to Z;
 /// `reversed` flips both. PIDs break ties so rows never swap at random.
-pub fn compare(column: Column, reversed: bool, a: (&Process, f32), b: (&Process, f32)) -> Ordering {
-    let ((pa, growth_a), (pb, growth_b)) = (a, b);
+pub fn compare(column: Column, reversed: bool, a: &Process, b: &Process) -> Ordering {
     let order = match column {
-        Column::Name => pa.name.to_lowercase().cmp(&pb.name.to_lowercase()),
-        Column::Memory => pb.memory.cmp(&pa.memory),
-        Column::Growth => growth_b.total_cmp(&growth_a),
+        Column::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        Column::Memory => b.memory.cmp(&a.memory),
         // Sort on what is displayed, so that rows do not jump over invisible digits.
-        Column::Cpu => tenths(pb.cpu).cmp(&tenths(pa.cpu)),
-        Column::Gpu => tenths(pb.gpu).cmp(&tenths(pa.gpu)),
-        Column::Disk => pb.disk.total_cmp(&pa.disk),
+        Column::Cpu => tenths(b.cpu).cmp(&tenths(a.cpu)),
+        Column::Gpu => tenths(b.gpu).cmp(&tenths(a.gpu)),
+        Column::Disk => b.disk.total_cmp(&a.disk),
     };
     let order = if reversed { order.reverse() } else { order };
-    order
-        .then(pb.memory.cmp(&pa.memory))
-        .then(pa.key.cmp(&pb.key))
+    order.then(b.memory.cmp(&a.memory)).then(a.key.cmp(&b.key))
 }
 
 fn tenths(share: f32) -> i32 {
@@ -278,12 +305,42 @@ mod tests {
     }
 
     #[test]
-    fn history_is_bounded_and_measures_growth() {
-        let mut track = Track::default();
+    fn moments_remember_apps_that_are_gone() {
+        let sample = |cpu: &[f32]| Sample {
+            processes: cpu
+                .iter()
+                .zip(1..)
+                .map(|(cpu, pid)| Process {
+                    cpu: *cpu,
+                    ..process(pid, pid, 0, &format!("/opt/tool{pid}"))
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut model = Model::default();
+        model.update(
+            sample(&[0.1, 0.4, 0.0, 0.2, 0.3, 0.05, 0.06]),
+            &HashMap::new(),
+        );
+        model.update(sample(&[0.1]), &HashMap::new());
+
+        let pids = |moment: &Moment| -> Vec<i32> {
+            let top = &moment.top[Resource::Cpu as usize];
+            top.iter().map(|c| c.key.pid).collect()
+        };
+        assert_eq!(pids(&model.moments[0]), [2, 5, 4, 1, 7]);
+        assert_eq!(pids(&model.moments[1]), [1]);
+        assert_eq!(model.moments[1].id, 1);
+        assert_eq!(model.moments.len(), model.cpu.len());
+    }
+
+    #[test]
+    fn history_is_bounded() {
+        let mut series = Series::new();
         for i in 0..HISTORY + 10 {
-            track.push(i as f32, 0.0, 0.0);
+            push(&mut series, i as f32);
         }
-        assert_eq!(track.memory.len(), HISTORY);
-        assert_eq!(track.growth(), (HISTORY - 1) as f32);
+        assert_eq!(series.len(), HISTORY);
+        assert_eq!(series.back(), Some(&((HISTORY + 9) as f32)));
     }
 }

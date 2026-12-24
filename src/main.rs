@@ -53,7 +53,7 @@ fn print_once() {
         "PID", "MEMORY", "CPU%", "GPU%"
     );
     let mut groups: Vec<_> = model.groups.iter().map(|g| (&g.total, g)).collect();
-    groups.sort_by(|a, b| model::compare(model::Column::Memory, false, (a.0, 0.0), (b.0, 0.0)));
+    groups.sort_by(|a, b| model::compare(model::Column::Memory, false, a.0, b.0));
     for (total, group) in groups {
         println!(
             "{:>7} {:>6} MB {:>6.1} {:>6.1}  {} ({})",

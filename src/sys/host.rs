@@ -20,6 +20,35 @@ pub fn sysctl<T: Copy>(name: &CStr) -> Option<T> {
     }
 }
 
+/// Raw value of a setting whose size is not known in advance, such as a text.
+pub fn sysctl_bytes(name: &CStr) -> Option<Vec<u8>> {
+    let mut buffer = vec![0u8; 256];
+    let mut size = buffer.len();
+    let null = std::ptr::null_mut();
+    let result = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            null,
+            0,
+        )
+    };
+    (result == 0).then_some(buffer)
+}
+
+/// Bytes (free, total) of the startup disk.
+pub fn disk_space() -> (u64, u64) {
+    unsafe {
+        let mut stat: libc::statfs = zeroed();
+        if libc::statfs(c"/".as_ptr(), &mut stat) != 0 {
+            return (0, 0);
+        }
+        let block = u64::from(stat.f_bsize);
+        (stat.f_bavail * block, stat.f_blocks * block)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Pressure {
     #[default]
@@ -114,6 +143,21 @@ impl Host {
             _ => Pressure::Normal,
         };
         memory
+    }
+
+    /// Threads of all processes together.
+    pub fn threads(&self) -> u32 {
+        // task count, thread count, load average, Mach factor
+        let mut info = [0u32; 4];
+        let (mut set, mut count) = (0, info.len() as u32);
+        unsafe {
+            if processor_set_default(self.port, &mut set) != 0 {
+                return 0;
+            }
+            processor_set_statistics(set, PROCESSOR_SET_LOAD_INFO, info.as_mut_ptr(), &mut count);
+            mach_port_deallocate(mach_task_self_, set);
+        }
+        info[1]
     }
 
     /// Load of each core since the previous call, 0..=1.
@@ -240,6 +284,13 @@ mod tests {
         let m = Memory::from_pages(38_654_705_664, 16_384, &vm);
         assert_eq!(m.used() + m.cache + m.free, m.total);
         assert!(m.system >= 309_108 * 16_384);
+    }
+
+    #[test]
+    fn live_threads_and_disk() {
+        assert!(Host::new().threads() > 0);
+        let (free, total) = disk_space();
+        assert!(free <= total && total > 0);
     }
 
     #[test]

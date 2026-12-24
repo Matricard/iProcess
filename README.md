@@ -17,9 +17,11 @@ The interface is in English, or in French when macOS is.
 - **Splits unified memory honestly.** Apps, system, compressed, cache and free
   always add up to the memory in your Mac. Cache is shown apart, since macOS
   gives it back on demand.
-- **Spots leaks.** Each line shows what it gained or lost over five minutes.
-- **Shows CPU, GPU, disk and power per app**, with five minutes of history.
-- **Closes things safely.** Quit first, force only if needed. A process is
+- **Shows CPU, GPU and disk use per app.**
+- **Tells who caused a spike.** The Performance page puts CPU, GPU, memory, disk
+  and network on one two-minute timeline. Click any moment to list the apps
+  behind it, even those that have ended since.
+- **Closes things safely.** Click ✕ to quit, right-click to force. A process is
   identified by PID *and* start time, so a reused PID is never hit by mistake.
 
 It needs no password, installs no helper and sends nothing over the network.
@@ -49,7 +51,7 @@ You need macOS 14 or later and [Rust](https://rustup.rs).
 
 - **System processes cannot be closed**, because that takes administrator
   rights. Their memory is read through Apple's own `top`, every 10 seconds, and
-  their disk use and power are not available.
+  their disk use is not available.
 - **The sum of all apps can exceed the RAM in use**: a footprint includes memory
   that is compressed or swapped to disk.
 - **Network use is for the whole Mac**, not per app. macOS has no public way to

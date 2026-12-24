@@ -143,6 +143,22 @@ fn parse_creator_pid(creator: &str) -> Option<i32> {
         .ok()
 }
 
+pub fn gpu_cores() -> Option<u64> {
+    services(c"IOAccelerator")?.find_map(|gpu| {
+        let count = gpu.property("gpu-core-count")?.downcast::<CFNumber>()?;
+        u64::try_from(count.to_i64()?).ok()
+    })
+}
+
+/// Name of the internal drive.
+pub fn drive_model() -> Option<String> {
+    services(c"IONVMeController")?.find_map(|drive| {
+        let model = drive.property("Model Number")?;
+        let model = model.downcast_into::<CFString>()?.to_string();
+        Some(model.trim().to_owned())
+    })
+}
+
 /// Total bytes (read, written) by every physical drive since boot.
 pub fn read_disk() -> (u64, u64) {
     let mut total = (0, 0);

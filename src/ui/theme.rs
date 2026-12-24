@@ -8,6 +8,10 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub struct Palette {
+    /// Frame of the window, around the rounded panel.
+    pub shell: Color32,
+    /// Active page in the rail.
+    pub amber: Color32,
     pub surface: Color32,
     pub raised: Color32,
     pub line: Color32,
@@ -22,6 +26,10 @@ pub struct Palette {
     pub orange: Color32,
     /// Compressed.
     pub aqua: Color32,
+    /// Curves of the timeline, like the logo.
+    pub phosphor: Color32,
+    /// Text on amber.
+    pub on_amber: Color32,
     /// Reclaimable cache: neutral, because it is not a cost.
     pub cache: Color32,
     pub free: Color32,
@@ -35,6 +43,8 @@ const fn hex(rgb: u32) -> Color32 {
 }
 
 const LIGHT: Palette = Palette {
+    shell: hex(0xe9e9ec),
+    amber: hex(0xd97706),
     surface: hex(0xffffff),
     raised: hex(0xf5f5f4),
     line: hex(0xe6e6e4),
@@ -46,6 +56,8 @@ const LIGHT: Palette = Palette {
     blue: hex(0x257de0),
     orange: hex(0xf47230),
     aqua: hex(0x00b894),
+    phosphor: hex(0x0c8f3c),
+    on_amber: hex(0xffffff),
     cache: hex(0xc4c4c1),
     free: hex(0xebebe9),
     good: hex(0x0aac23),
@@ -54,19 +66,23 @@ const LIGHT: Palette = Palette {
 };
 
 const DARK: Palette = Palette {
-    surface: hex(0x191919),
-    raised: hex(0x232323),
-    line: hex(0x303030),
-    hover: hex(0x222222),
-    selected: hex(0x1d3450),
-    ink: hex(0xefefef),
-    ink_2: hex(0xb0b0b0),
-    ink_3: hex(0x8f8f8f),
+    shell: hex(0x060608),
+    amber: hex(0xfbbf24),
+    surface: hex(0x121216),
+    raised: hex(0x1c1c24),
+    line: hex(0x27272b),
+    hover: hex(0x1a1a21),
+    selected: hex(0x1d2f4a),
+    ink: hex(0xececf1),
+    ink_2: hex(0xb0b0ba),
+    ink_3: hex(0x8d8d98),
     blue: hex(0x338ced),
     orange: hex(0xe76624),
     aqua: hex(0x00a888),
-    cache: hex(0x5e5e5e),
-    free: hex(0x2e2e2e),
+    phosphor: hex(0x3ddc6b),
+    on_amber: hex(0x141617),
+    cache: hex(0x5c5c66),
+    free: hex(0x2a2a33),
     good: hex(0x0aac23),
     warning: hex(0xfbb315),
     critical: hex(0xdc3c3d),

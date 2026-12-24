@@ -33,15 +33,11 @@ pub struct Process {
     pub mine: bool,
     /// Physical footprint: resident + compressed + swapped + GPU memory.
     pub memory: u64,
-    pub peak: u64,
-    pub resident: u64,
-    pub neural: u64,
     /// Share of the whole machine, 0..=1.
     pub cpu: f32,
     pub gpu: f32,
     /// Bytes per second.
     pub disk: f32,
-    pub watts: f32,
 }
 
 #[derive(Clone)]
@@ -57,7 +53,6 @@ struct Counters {
     cpu_ns: u64,
     gpu_ns: u64,
     disk: u64,
-    energy_nj: u64,
 }
 
 type ResponsibleFn = unsafe extern "C" fn(i32) -> i32;
@@ -142,15 +137,10 @@ impl ProcessReader {
             };
             if let Some(u) = usage {
                 process.memory = u.phys_footprint;
-                process.peak = u.lifetime_max_phys_footprint;
-                process.resident = u.resident_size;
-                process.neural = u.neural_footprint;
                 current.cpu_ns = ((u.user_time + u.system_time) as f64 * self.timebase) as u64;
                 current.disk = u.diskio_bytesread + u.diskio_byteswritten;
-                current.energy_nj = u.energy_nj;
             } else {
                 let (resident, cpu_ns) = ps.get(&pid).copied().unwrap_or_default();
-                process.resident = resident;
                 process.memory = self.top.get(&pid).copied().unwrap_or(resident);
                 current.cpu_ns = cpu_ns;
             }
@@ -159,7 +149,6 @@ impl ProcessReader {
                 process.cpu = (rate(current.cpu_ns, before.cpu_ns) / 1e9 / self.cores).min(1.0);
                 process.gpu = (rate(current.gpu_ns, before.gpu_ns) / 1e9).min(1.0);
                 process.disk = rate(current.disk, before.disk);
-                process.watts = rate(current.energy_nj, before.energy_nj) / 1e9;
             }
             counters.insert(key, current);
             identities.insert(key, identity);
