@@ -4,10 +4,10 @@ use super::paint::breakdown;
 use super::theme::{Palette, palette, regular, semibold};
 use crate::model::{Model, memory_parts};
 use crate::sys::host::Pressure;
-use crate::text::{bytes, tr};
-use eframe::egui::{Align2, Rect, Sense, Ui, vec2};
+use crate::text::{bytes, rate, tr};
+use eframe::egui::{Align2, Rect, Sense, Ui, pos2, vec2};
 
-const HEIGHT: f32 = 128.0;
+const HEIGHT: f32 = 176.0;
 
 pub fn show(ui: &mut Ui, model: &Model) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
@@ -161,17 +161,14 @@ fn show_memory(ui: &mut Ui, rect: Rect, model: &Model, colors: &Palette) {
     let area = rect.with_min_y(rect.top() + 46.0);
     breakdown(ui, area, &parts, |value| bytes(value as f32), colors);
 
+    show_swap(ui, rect.with_min_y(rect.top() + 122.0), model, colors);
+
     let cache = bytes(m.cache as f32);
-    let swap = bytes(m.swap_used as f32);
     let gpu = bytes(model.sample.gpu_memory as f32);
     let note = if tr("en", "fr") == "fr" {
-        format!(
-            "{cache} de cache compris dans Libre  ·  {swap} de swap sur le disque  ·  {gpu} actifs côté GPU"
-        )
+        format!("{cache} de cache compris dans Libre  ·  {gpu} actifs côté GPU")
     } else {
-        format!(
-            "Free includes {cache} of cache  ·  {swap} swapped to disk  ·  {gpu} active on the GPU"
-        )
+        format!("Free includes {cache} of cache  ·  {gpu} active on the GPU")
     };
     ui.painter().text(
         rect.left_bottom(),
@@ -180,4 +177,66 @@ fn show_memory(ui: &mut Ui, rect: Rect, model: &Model, colors: &Palette) {
         regular(12.0),
         colors.ink_3,
     );
+}
+
+/// Memory that overflowed to the disk, on the scale of the bar above.
+fn show_swap(ui: &mut Ui, rect: Rect, model: &Model, colors: &Palette) {
+    let m = &model.sample.memory;
+    let (read, written) = model.sample.swap;
+    let track = Rect::from_min_size(rect.left_top(), vec2(rect.width(), 6.0));
+    let share = (m.swap_used as f32 / m.total.max(1) as f32).min(1.0);
+    let p = ui.painter();
+    p.rect_filled(track, 3.0, colors.free);
+    if m.swap_used > 0 {
+        let width = (track.width() * share).max(3.0);
+        p.rect_filled(track.with_max_x(track.left() + width), 3.0, colors.amber);
+    }
+
+    let y = track.bottom() + 14.0;
+    let text = |x: f32, text: &str, font, ink| {
+        let at = pos2(x, y);
+        p.text(at, Align2::LEFT_CENTER, text, font, ink).right()
+    };
+    let swatch = Rect::from_center_size(pos2(rect.left() + 4.5, y), vec2(9.0, 9.0));
+    p.rect_filled(swatch, 2.0, colors.amber);
+    let x = text(rect.left() + 14.0, "Swap", regular(12.0), colors.ink_2);
+    let amount = bytes(m.swap_used as f32);
+    let x = text(x + 8.0, &amount, semibold(13.0), colors.ink);
+
+    // Little of it moves all the time, which slows nothing down.
+    let busy = 1024.0 * 1024.0;
+    let (now, ink) = if written >= busy {
+        let verb = tr("writing", "s’écrit en ce moment :");
+        (format!("{verb} {}", rate(written)), colors.warning)
+    } else if read >= busy {
+        let verb = tr("reading back", "se relit en ce moment :");
+        (format!("{verb} {}", rate(read)), colors.warning)
+    } else if m.swap_used == 0 {
+        let fits = tr("everything fits in RAM", "tout tient dans la RAM");
+        (fits.to_owned(), colors.ink_3)
+    } else {
+        let idle = tr("not moving", "ne bouge pas");
+        (idle.to_owned(), colors.ink_3)
+    };
+    text(x + 10.0, &now, regular(12.0), ink);
+    let since = format!(
+        "{} {}",
+        bytes(m.swapped.1 as f32),
+        tr("written since startup", "écrits depuis l’allumage")
+    );
+    let end = pos2(rect.right(), y);
+    p.text(
+        end,
+        Align2::RIGHT_CENTER,
+        since,
+        regular(12.0),
+        colors.ink_3,
+    );
+
+    let id = ui.scope_id().with("swap");
+    ui.interact(track.with_max_y(y + 8.0), id, Sense::hover())
+        .on_hover_text(tr(
+            "Memory that no longer fits in RAM and waits on the SSD, on the same scale as the bar above. A stable amount is harmless. When it keeps being written, your Mac slows down.",
+            "La mémoire qui ne tient plus dans la RAM et attend sur le SSD, à la même échelle que la barre du dessus. Une quantité stable ne gêne pas. Si elle s’écrit sans arrêt, ton Mac ralentit.",
+        ));
 }

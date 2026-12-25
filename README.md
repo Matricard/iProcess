@@ -16,9 +16,11 @@ The interface is in English, or in French when macOS is.
   included. What macOS compressed or swapped to disk is shown beside it.
 - **Finds AI models.** A model loaded by llama.cpp or Ollama gets its own line,
   with the memory its file takes on the GPU, which macOS counts under no name.
-- **Splits unified memory honestly.** Apps, background, system with
-  its kernel, shared, compressed and free always add up to the memory in your Mac. Free includes the file cache,
-  since macOS gives it back on demand.
+- **Splits unified memory honestly.** Apps, background, system with its kernel,
+  shared, compressed and free always add up to the memory in your Mac. Free
+  includes the file cache, since macOS gives it back on demand.
+- **Follows swap.** How much memory overflowed to the SSD, on the same scale as
+  the RAM, and whether it is being written right now.
 - **Shows CPU, GPU and disk use per app.**
 - **Tells who caused a spike.** The Performance page puts CPU, GPU, memory, disk
   and network on one two-minute timeline. Click any moment to list the apps

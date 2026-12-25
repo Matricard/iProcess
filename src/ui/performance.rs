@@ -516,7 +516,14 @@ fn show_lane(ui: &mut Ui, lane: &Lane, model: &Model, left: f32, colors: &Palett
         }
     } else {
         show_layers(p, rect, model, colors);
-        for (index, (name, color)) in layers(colors).into_iter().enumerate() {
+        let latest = model.moments.back();
+        let layers = layers(colors).into_iter().enumerate();
+        let layers = layers.map(|(i, (name, color))| {
+            let now = latest.map_or(0.0, |m| m.memory[i]);
+            (name, color, now)
+        });
+        let swap = ("Swap", colors.amber, latest.map_or(0.0, |m| m.swap));
+        for (index, (name, color, now)) in layers.chain([swap]).enumerate() {
             let y = rect.top() + 72.0 + index as f32 * 17.0;
             if y + 12.0 > rect.bottom() {
                 break;
@@ -526,7 +533,6 @@ fn show_lane(ui: &mut Ui, lane: &Lane, model: &Model, left: f32, colors: &Palett
             let small = regular(11.5);
             let text = pos2(left + 14.0, y);
             p.text(text, Align2::LEFT_TOP, name, small.clone(), colors.ink_2);
-            let now = model.moments.back().map_or(0.0, |m| m.memory[index]);
             p.text(
                 pos2(left + LABELS - 10.0, y),
                 Align2::RIGHT_TOP,
@@ -584,6 +590,12 @@ fn show_layers(p: &Painter, rect: Rect, model: &Model, colors: &Palette) {
             glow(p, &edge, colors.phosphor);
             p.line(edge, Stroke::new(1.75, colors.phosphor));
         }
+    }
+    // Not in RAM, so a line of its own instead of a layer.
+    if model.moments.iter().any(|m| m.swap > 0.0) {
+        let swap = model.moments.iter().enumerate();
+        let line = swap.map(|(i, m)| at(i, m.swap)).collect();
+        p.line(line, Stroke::new(1.75, colors.amber));
     }
 }
 

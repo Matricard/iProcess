@@ -74,6 +74,8 @@ pub struct Memory {
     /// What the compressor holds, once unpacked.
     pub compressed_original: u64,
     pub swap_used: u64,
+    /// Bytes read back from swap, and written to it, since boot.
+    pub swapped: (u64, u64),
     pub pressure: Pressure,
 }
 
@@ -130,6 +132,7 @@ impl Memory {
             cache,
             free,
             compressed_original: bytes(vm.total_uncompressed_pages_in_compressor),
+            swapped: (bytes(vm.swapins), bytes(vm.swapouts)),
             ..Default::default()
         }
     }

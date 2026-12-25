@@ -27,6 +27,8 @@ pub struct Sample {
     pub gpu: Option<f32>,
     /// Bytes per second: read, written.
     pub disk: (f32, f32),
+    /// Bytes per second: read back from swap, written to it. Part of `disk`.
+    pub swap: (f32, f32),
     /// Bytes per second: received, sent.
     pub network: (f32, f32),
     /// Startup disk, in bytes: free, total.
@@ -44,8 +46,8 @@ impl Sample {
     }
 }
 
-/// When, disk bytes, network bytes. Cumulative since boot.
-type Counters = (Instant, (u64, u64), (u64, u64));
+/// When, then bytes of the disk, the network and swap. Cumulative since boot.
+type Counters = (Instant, [(u64, u64); 3]);
 
 pub struct Sampler {
     host: Host,
@@ -72,8 +74,8 @@ impl Sampler {
         let mut memory = self.host.memory();
         let mut processes = self.processes.read(&gpu.time_by_pid);
         let (disk, network, now) = (iokit::read_disk(), host::read_network(), Instant::now());
-        let (mut disk_rate, mut network_rate) = Default::default();
-        if let Some((at, old_disk, old_network)) = self.previous {
+        let (mut disk_rate, mut network_rate, mut swap_rate) = Default::default();
+        if let Some((at, [old_disk, old_network, old_swap])) = self.previous {
             let secs = (now - at).as_secs_f32();
             let rate = |new: (u64, u64), old: (u64, u64)| {
                 (
@@ -83,8 +85,9 @@ impl Sampler {
             };
             disk_rate = rate(disk, old_disk);
             network_rate = rate(network, old_network);
+            swap_rate = rate(memory.swapped, old_swap);
         }
-        self.previous = Some((now, disk, network));
+        self.previous = Some((now, [disk, network, memory.swapped]));
         let models = processes.iter().filter_map(|p| p.model.as_ref());
         memory.claim_models(models.map(|m| m.memory).sum(), gpu.memory);
         let listed = processes.iter().filter(|p| p.key.pid != 0);
@@ -100,6 +103,7 @@ impl Sampler {
             cores: self.host.cores(),
             gpu: gpu.utilization,
             disk: disk_rate,
+            swap: swap_rate,
             network: network_rate,
             disk_space: host::disk_space(),
             threads: self.host.threads(),

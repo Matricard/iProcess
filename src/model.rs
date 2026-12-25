@@ -95,6 +95,8 @@ pub struct Moment {
     pub id: u64,
     /// Bytes in use, as split by `memory_parts`.
     pub memory: [f32; 5],
+    /// Bytes waiting on the disk because they did not fit.
+    pub swap: f32,
     /// Largest first, in the order of `Resource::ALL`.
     pub top: [Vec<Culprit>; 4],
 }
@@ -174,6 +176,7 @@ impl Model {
         let moment = Moment {
             id: last_id.map_or(0, |id| id + 1),
             memory: memory_parts(&self.groups, &sample.memory).map(|part| part as f32),
+            swap: sample.memory.swap_used as f32,
             top: Resource::ALL.map(|resource| culprits(&self.groups, resource)),
         };
         push(&mut self.moments, moment);
