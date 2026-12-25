@@ -12,13 +12,13 @@ The interface is in English, or in French when macOS is.
 
 - **Counts whole apps.** A browser is one line, with all its helpers and tabs
   added up. Open the line to see each process.
-- **Shows real memory.** RAM, compressed, swapped and GPU memory together: the
-  *physical footprint*, the figure macOS itself uses to judge a process.
+- **Shows real memory.** What each app holds in RAM right now, GPU memory
+  included. What macOS compressed or swapped to disk is shown beside it.
 - **Finds AI models.** A model loaded by llama.cpp or Ollama gets its own line,
   with the memory its file takes on the GPU, which macOS counts under no name.
-- **Splits unified memory honestly.** Apps, system, compressed, cache and free
-  always add up to the memory in your Mac. Cache is shown apart, since macOS
-  gives it back on demand.
+- **Splits unified memory honestly.** Apps, background, system with
+  its kernel, shared, compressed and free always add up to the memory in your Mac. Free includes the file cache,
+  since macOS gives it back on demand.
 - **Shows CPU, GPU and disk use per app.**
 - **Tells who caused a spike.** The Performance page puts CPU, GPU, memory, disk
   and network on one two-minute timeline. Click any moment to list the apps
@@ -60,8 +60,10 @@ You need macOS 14 or later and [Rust](https://rustup.rs).
 - **System processes cannot be closed**, because that takes administrator
   rights. Their memory is read through Apple's own `top`, every 10 seconds, and
   their disk use is not available.
-- **The sum of all apps can exceed the RAM in use**: a footprint includes memory
-  that is compressed or swapped to disk.
+- **Some memory has no owner.** macOS does not say which process uses part of the
+  RAM, often because several share it. It is shown as a part of its own.
+- **What is compressed is read every 10 seconds**, so an app that wakes up can show
+  too little real memory until the next reading.
 - **Network use is for the whole Mac**, not per app. macOS has no public way to
   read it per process.
 - **iProcess's own memory goes up and down.** It rests at about 85 MB. On an M5 Max,

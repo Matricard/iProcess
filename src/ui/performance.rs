@@ -543,11 +543,13 @@ fn show_lane(ui: &mut Ui, lane: &Lane, model: &Model, left: f32, colors: &Palett
 }
 
 /// From the bottom up, in fading shades of the green of the other curves.
-fn layers(colors: &Palette) -> [(&'static str, Color32); 3] {
+fn layers(colors: &Palette) -> [(&'static str, Color32); 5] {
     let shade = |strength| colors.surface.lerp_to_gamma(colors.phosphor, strength);
     [
         (tr("Apps", "Apps"), shade(0.68)),
-        (tr("System", "Système"), shade(0.44)),
+        (tr("Background", "Arrière-plan"), shade(0.61)),
+        (tr("System", "Système"), shade(0.38)),
+        (tr("Shared", "Partagé"), shade(0.54)),
         (tr("Compressed", "Compressé"), shade(0.25)),
     ]
 }
@@ -575,7 +577,7 @@ fn show_layers(p: &Painter, rect: Rect, model: &Model, colors: &Palette) {
             mesh.add_triangle(2 * i + 1, 2 * i + 2, 2 * i + 3);
         }
         p.add(Shape::mesh(mesh));
-        if layer < 2 {
+        if layer < 4 {
             // A gap in the color of the page keeps the layers apart.
             p.line(edge, Stroke::new(2.0, colors.surface));
         } else {

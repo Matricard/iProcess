@@ -9,7 +9,7 @@ use crate::model::Group;
 use crate::storage;
 use crate::sys::process::ProcKey;
 use crate::sys::traffic::{self, Traffic};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 
@@ -183,6 +183,16 @@ impl History {
                 app.written + bytes
             };
         }
+        // Remember the owner of a process that ended only while it can still
+        // have traffic to count.
+        let alive: HashSet<i32> = groups
+            .iter()
+            .flat_map(|g| g.members.iter().map(|p| p.key.pid))
+            .collect();
+        let counted = traffic.received.keys().filter_map(|p| traffic::split(p));
+        let counted: HashSet<i32> = counted.map(|(_, pid)| pid).collect();
+        self.owners
+            .retain(|pid, _| alive.contains(pid) || counted.contains(pid));
         for (process, bytes) in &traffic.received {
             let before = self.received.get(process).copied().unwrap_or(0);
             // A smaller count means the PID was reused.

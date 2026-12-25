@@ -17,6 +17,7 @@ use crate::sys::machine::Machine;
 use crate::sys::process::{ProcKey, Process};
 use crate::sys::{Sampler, apps};
 use crate::text::{bytes, now, tr};
+use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{
     self, Align, CentralPanel, CornerRadius, Frame, Key, Layout, Margin, Modifiers, Panel, Rangef,
     Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, ViewportCommand, WindowLevel, vec2,
@@ -143,7 +144,9 @@ impl App {
                 }
                 let interval = Duration::from_secs(model.interval as u64);
                 drop(model);
-                ctx.request_repaint();
+                // Without a delay egui draws twice, and each drawing makes the
+                // graphics driver hold over 200 MB for about a second.
+                ctx.request_repaint_after(Duration::from_millis(1));
                 std::thread::sleep(interval.saturating_sub(start.elapsed()));
             }
         });
@@ -176,8 +179,8 @@ impl App {
         rail::title(ui, rect);
     }
 
-    /// Filters and search.
-    fn toolbar(&mut self, ui: &mut Ui) {
+    /// Filters, each with the memory its lines add up to, and search.
+    fn toolbar(&mut self, ui: &mut Ui, model: &Model) {
         ui.horizontal_centered(|ui| {
             let colors = theme::palette(ui);
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -193,7 +196,17 @@ impl App {
                 } else {
                     (colors.ink_2, egui::Color32::TRANSPARENT)
                 };
-                let button = egui::Button::new(RichText::new(label).color(ink))
+                let groups = model.groups.iter();
+                let memory = groups.filter(|g| kind.is_none_or(|k| k == g.kind));
+                let memory: u64 = memory.map(|g| g.total.memory).sum();
+                let mut text = LayoutJob::default();
+                let mut add = |part: &str, space, ink| {
+                    let format = TextFormat::simple(theme::regular(13.0), ink);
+                    text.append(part, space, format);
+                };
+                add(label, 0.0, ink);
+                add(&bytes(memory as f32), 7.0, colors.ink_3);
+                let button = egui::Button::new(text)
                     .selected(active)
                     .corner_radius(8)
                     .fill(fill);
@@ -492,7 +505,7 @@ impl eframe::App for App {
                     ..Margin::ZERO
                 }))
                 .show_separator_line(false)
-                .show(ui, |ui| self.toolbar(ui));
+                .show(ui, |ui| self.toolbar(ui, &model));
         }
         if self.notice.is_some() {
             Panel::bottom("notice")

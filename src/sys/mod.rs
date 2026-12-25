@@ -67,8 +67,10 @@ impl Sampler {
     }
 
     pub fn sample(&mut self) -> Sample {
+        // Side by side, since pages move between what these two count.
         let gpu = iokit::read_gpu();
-        let processes = self.processes.read(&gpu.time_by_pid);
+        let mut memory = self.host.memory();
+        let mut processes = self.processes.read(&gpu.time_by_pid);
         let (disk, network, now) = (iokit::read_disk(), host::read_network(), Instant::now());
         let (mut disk_rate, mut network_rate) = Default::default();
         if let Some((at, old_disk, old_network)) = self.previous {
@@ -83,9 +85,14 @@ impl Sampler {
             network_rate = rate(network, old_network);
         }
         self.previous = Some((now, disk, network));
-        let mut memory = self.host.memory();
         let models = processes.iter().filter_map(|p| p.model.as_ref());
         memory.claim_models(models.map(|m| m.memory).sum(), gpu.memory);
+        let listed = processes.iter().filter(|p| p.key.pid != 0);
+        memory.assign(listed.map(|p| p.memory).sum());
+        // Tools give the kernel a few megabytes, and count the rest nowhere.
+        if let Some(kernel) = processes.iter_mut().find(|p| p.key.pid == 0) {
+            (kernel.memory, kernel.packed) = (memory.system, 0);
+        }
         let (swap, upkeep) = iokit::read_file_system();
         Sample {
             memory,

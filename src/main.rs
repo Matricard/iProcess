@@ -31,9 +31,10 @@ fn print_once() {
     let m = &sample.memory;
     let gb = |value: u64| value as f64 / f64::from(1 << 30);
     println!(
-        "Used {:.2} GB = apps {:.2} + system {:.2} + compressed {:.2}",
+        "Used {:.2} GB = processes {:.2} + shared {:.2} + kernel {:.2} + compressed {:.2}",
         gb(m.used()),
         gb(m.apps),
+        gb(m.shared),
         gb(m.system),
         gb(m.compressed)
     );
@@ -51,16 +52,17 @@ fn print_once() {
         (sample.network.0 + sample.network.1) / 1024.0
     );
     println!(
-        "{:>7} {:>9} {:>6} {:>6}  NAME",
-        "PID", "MEMORY", "CPU%", "GPU%"
+        "{:>7} {:>9} {:>10} {:>6} {:>6}  NAME",
+        "PID", "MEMORY", "COMPRESSED", "CPU%", "GPU%"
     );
     let mut groups: Vec<_> = model.groups.iter().map(|g| (&g.total, g)).collect();
     groups.sort_by(|a, b| model::compare(model::Column::Memory, false, a.0, b.0));
     for (total, group) in groups {
         println!(
-            "{:>7} {:>6} MB {:>6.1} {:>6.1}  {} ({})",
+            "{:>7} {:>6} MB {:>7} MB {:>6.1} {:>6.1}  {} ({})",
             group.key.pid,
             total.memory >> 20,
+            total.packed >> 20,
             total.cpu * 100.0,
             total.gpu * 100.0,
             group.name,

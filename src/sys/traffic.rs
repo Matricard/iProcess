@@ -4,7 +4,7 @@
 //! `/usr/bin/nettop`, which ships with macOS, adds them up while it runs, so
 //! one quiet copy runs for as long as iProcess does.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -30,16 +30,21 @@ pub fn watch() -> Arc<Mutex<Traffic>> {
             *shared.lock().unwrap() = Traffic::default();
             if let Some((mut child, output)) = start() {
                 let mut rounds = 0;
+                let mut seen = HashSet::new();
                 for line in BufReader::new(output).lines().map_while(Result::ok) {
                     let mut traffic = shared.lock().unwrap();
                     match parse(&line) {
                         Some((process, bytes)) => {
+                            seen.insert(process.to_owned());
                             traffic.received.insert(process.to_owned(), bytes);
                         }
                         // Each round starts with the column names.
                         None if line.contains("bytes_in") => {
                             rounds += 1;
                             traffic.settled = rounds > 1;
+                            // Forget processes that nettop itself forgot.
+                            traffic.received.retain(|p, _| seen.contains(p));
+                            seen.clear();
                         }
                         None => {}
                     }

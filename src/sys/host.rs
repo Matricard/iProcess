@@ -56,12 +56,14 @@ pub enum Pressure {
     Critical,
 }
 
-/// Where every byte of physical memory is. The five parts add up to `total`.
+/// Where every byte of physical memory is. The six parts add up to `total`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Memory {
     pub total: u64,
-    /// Private memory of apps and processes, resident and not compressed.
+    /// Memory of the processes in the list, not compressed.
     pub apps: u64,
+    /// Same kind of memory, but that no single process accounts for.
+    pub shared: u64,
     /// Memory macOS cannot move: kernel, drivers, firmware reservations.
     pub system: u64,
     /// Physical space taken by the compressor.
@@ -77,7 +79,7 @@ pub struct Memory {
 
 impl Memory {
     pub fn used(&self) -> u64 {
-        self.apps + self.system + self.compressed
+        self.apps + self.shared + self.system + self.compressed
     }
 
     /// Counts loaded AI models as used by apps. macOS counts their pages with
@@ -95,6 +97,19 @@ impl Memory {
             left -= taken;
         }
         self.apps += models - left;
+        // Graphics memory belongs to processes too, but macOS counts it with
+        // the kernel's for as long as the GPU uses it.
+        let counted = if on_gpu >= models / 2 { models } else { 0 };
+        let graphics = on_gpu.saturating_sub(counted).min(self.system);
+        self.system -= graphics;
+        self.apps += graphics;
+    }
+
+    /// Sets apart what the listed processes do not account for.
+    pub fn assign(&mut self, listed: u64) {
+        let all = self.apps + self.shared;
+        self.apps = listed.min(all);
+        self.shared = all - self.apps;
     }
 
     fn from_pages(total: u64, page: u64, vm: &VmStatistics64) -> Self {
@@ -285,16 +300,30 @@ mod tests {
         let parts = |m: Memory| (m.apps, m.system, m.cache);
         let mut busy = memory;
         busy.claim_models(20, 21);
-        assert_eq!(parts(busy), (25, 4, 3));
+        assert_eq!(parts(busy), (26, 3, 3));
         let mut resting = Memory {
             system: 4,
             cache: 23,
             ..memory
         };
         resting.claim_models(20, 1);
-        assert_eq!(parts(resting), (25, 4, 3));
+        assert_eq!(parts(resting), (26, 3, 3));
         resting.claim_models(100, 0);
         assert_eq!(parts(resting), (32, 0, 0));
+    }
+
+    #[test]
+    fn the_list_and_the_shared_part_make_the_whole() {
+        let mut memory = Memory {
+            apps: 10,
+            system: 4,
+            compressed: 1,
+            ..Default::default()
+        };
+        memory.assign(7);
+        assert_eq!((memory.apps, memory.shared, memory.used()), (7, 3, 15));
+        memory.assign(12);
+        assert_eq!((memory.apps, memory.shared, memory.used()), (10, 0, 15));
     }
 
     #[test]

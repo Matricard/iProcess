@@ -6,10 +6,12 @@
 
 use super::ffi::*;
 use super::models::{self, Loaded};
+use crate::text::tr;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
 use std::mem::{size_of, zeroed};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// `top` costs about 0.25 s of CPU per run, and measuring a large model about
@@ -33,9 +35,10 @@ pub struct Process {
     pub path: String,
     /// Belongs to the current user, so it can be closed.
     pub mine: bool,
-    /// Physical footprint: resident + compressed + swapped + GPU memory, plus
-    /// the AI model it has mapped.
+    /// What it holds in RAM right now, GPU memory and mapped AI model included.
     pub memory: u64,
+    /// The rest of its physical footprint: compressed, or swapped to disk.
+    pub packed: u64,
     /// AI model it holds in memory. Its name can be empty.
     pub model: Option<Loaded>,
     /// Share of the whole machine, 0..=1.
@@ -62,6 +65,38 @@ struct Counters {
     disk: u64,
 }
 
+/// Average of the values added since it was last taken.
+#[derive(Default)]
+struct Average {
+    sum: u64,
+    count: u64,
+}
+
+impl Average {
+    fn take(&mut self) -> Option<u64> {
+        let Self { sum, count } = std::mem::take(self);
+        sum.checked_div(count)
+    }
+}
+
+/// Our own memory rises at each redraw, right after the processes are read. One
+/// reading per round would always catch its lowest point, so take several.
+fn watch_own_memory() -> Arc<Mutex<Average>> {
+    let average = Arc::new(Mutex::new(Average::default()));
+    let shared = Arc::downgrade(&average);
+    std::thread::spawn(move || {
+        while let Some(average) = shared.upgrade() {
+            if let Some(usage) = rusage(std::process::id() as i32) {
+                let mut average = average.lock().unwrap();
+                average.sum += usage.phys_footprint;
+                average.count += 1;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
+    average
+}
+
 type ResponsibleFn = unsafe extern "C" fn(i32) -> i32;
 
 pub struct ProcessReader {
@@ -73,7 +108,9 @@ pub struct ProcessReader {
     identities: HashMap<ProcKey, Identity>,
     previous: HashMap<ProcKey, Counters>,
     previous_at: Option<Instant>,
-    top: HashMap<i32, u64>,
+    /// PID → (physical footprint, compressed or swapped part of it).
+    top: HashMap<i32, (u64, u64)>,
+    own: Arc<Mutex<Average>>,
     models: HashMap<ProcKey, Loaded>,
     top_at: Option<Instant>,
 }
@@ -99,6 +136,7 @@ impl ProcessReader {
             previous: HashMap::new(),
             previous_at: None,
             top: HashMap::new(),
+            own: watch_own_memory(),
             models: HashMap::new(),
             top_at: None,
         }
@@ -158,13 +196,21 @@ impl ProcessReader {
                 }
                 process.model = self.models.get(&key).cloned();
                 let mapped = process.model.as_ref().map_or(0, |m| m.memory);
-                process.memory = u.phys_footprint + mapped;
+                let mut footprint = u.phys_footprint;
+                if pid == std::process::id() as i32 {
+                    footprint = self.own.lock().unwrap().take().unwrap_or(footprint);
+                }
+                let packed = self.top.get(&pid).map_or(0, |(_, packed)| *packed);
+                process.packed = packed.min(footprint);
+                process.memory = footprint - process.packed + mapped;
                 current.cpu_ns = ((u.user_time + u.system_time) as f64 * self.timebase) as u64;
                 process.written = u.diskio_byteswritten;
                 current.disk = u.diskio_bytesread + u.diskio_byteswritten;
             } else {
                 let (resident, cpu_ns) = ps.get(&pid).copied().unwrap_or_default();
-                process.memory = self.top.get(&pid).copied().unwrap_or(resident);
+                let (footprint, packed) = self.top.get(&pid).copied().unwrap_or((resident, 0));
+                process.packed = packed.min(footprint);
+                process.memory = footprint - process.packed;
                 current.cpu_ns = cpu_ns;
             }
             if let (Some(before), Some(secs)) = (self.previous.get(&key), elapsed) {
@@ -194,14 +240,17 @@ impl ProcessReader {
             .filter(|b| !b.is_empty())
             .unwrap_or(&comm);
         let mut name = if pid == 0 {
-            "kernel_task".to_owned()
+            tr("Kernel (kernel_task)", "Noyau (kernel_task)").to_owned()
         } else {
             base.to_owned()
         };
-        if is_interpreter(base)
-            && let Some(script) = script_of(pid)
-        {
-            name = format!("{base} · {script}");
+        if is_interpreter(base) {
+            name = match script_of(pid) {
+                // Some servers replace the interpreter's name with their own.
+                Some(Program::Named(own)) => own,
+                Some(Program::Script(script)) => format!("{base} · {script}"),
+                None => name,
+            };
         }
         let leader = match self.responsible.map(|f| unsafe { f(pid) }) {
             Some(leader) if leader > 0 => leader,
@@ -269,9 +318,16 @@ fn is_interpreter(name: &str) -> bool {
     .contains(&stem.as_str())
 }
 
-/// File name of the script an interpreter runs. Only that name is kept: full
+/// What an interpreter runs.
+#[derive(Debug, PartialEq)]
+enum Program {
+    Script(String),
+    Named(String),
+}
+
+/// File name of the script an interpreter runs, or the name it goes by. Only that name is kept: full
 /// command lines can hold secrets.
-fn script_of(pid: i32) -> Option<String> {
+fn script_of(pid: i32) -> Option<Program> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut buffer = vec![0u8; 64 * 1024];
     let mut size = buffer.len();
@@ -288,7 +344,23 @@ fn script_of(pid: i32) -> Option<String> {
     if result != 0 {
         return None;
     }
-    parse_script(&buffer[..size])
+    let raw = &buffer[..size];
+    parse_name(raw)
+        .map(Program::Named)
+        .or_else(|| parse_script(raw).map(Program::Script))
+}
+
+/// Name in the first argument, unless it is the interpreter's. Only its first
+/// word is kept, for the same reason as above.
+fn parse_name(raw: &[u8]) -> Option<String> {
+    let rest = raw.get(4..)?;
+    let end = rest.iter().position(|b| *b == 0)?;
+    let start = end + rest[end..].iter().position(|b| *b != 0)?;
+    let first = String::from_utf8_lossy(rest[start..].split(|b| *b == 0).next()?);
+    let name = first.split_whitespace().next()?.rsplit('/').next()?;
+    let name = name.trim_start_matches('-').trim_end_matches(':');
+    let own = name.chars().any(char::is_alphabetic) && !is_interpreter(name);
+    own.then(|| name.to_owned())
 }
 
 /// Layout: argc (i32), executable path, NUL padding, then argc NUL-ended arguments.
@@ -324,10 +396,10 @@ fn parse_script(raw: &[u8]) -> Option<String> {
     }
 }
 
-/// PID → physical footprint, as reported by `top`.
-fn read_top() -> HashMap<i32, u64> {
+/// PID → (physical footprint, compressed or swapped part), as reported by `top`.
+fn read_top() -> HashMap<i32, (u64, u64)> {
     let output = Command::new("/usr/bin/top")
-        .args(["-l", "1", "-stats", "pid,mem"])
+        .args(["-l", "1", "-stats", "pid,mem,cmprs"])
         .output();
     let Ok(output) = output else {
         return HashMap::new();
@@ -338,7 +410,9 @@ fn read_top() -> HashMap<i32, u64> {
         .skip(1)
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
-            Some((fields.next()?.parse().ok()?, parse_size(fields.next()?)?))
+            let pid = fields.next()?.parse().ok()?;
+            let footprint = parse_size(fields.next()?)?;
+            Some((pid, (footprint, parse_size(fields.next()?)?)))
         })
         .collect()
 }
@@ -400,6 +474,21 @@ mod tests {
         assert_eq!(parse_size("7232K+"), Some(7232 << 10));
         assert_eq!(parse_size("0B"), Some(0));
         assert_eq!(parse_size("N/A"), None);
+    }
+
+    #[test]
+    fn programs_that_rename_themselves() {
+        let name = |first| parse_name(&raw_args(&[first, "--key=SECRET"]));
+        assert_eq!(name("omlx-server").as_deref(), Some("omlx-server"));
+        assert_eq!(name("gunicorn: master [x]").as_deref(), Some("gunicorn"));
+        assert_eq!(name("/opt/bin/python3.12"), None);
+    }
+
+    #[test]
+    fn own_average_starts_over() {
+        let mut average = Average { sum: 400, count: 4 };
+        assert_eq!(average.take(), Some(100));
+        assert_eq!(average.take(), None);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use super::paint::breakdown;
 use super::theme::{Palette, palette, regular, semibold};
-use crate::model::Model;
+use crate::model::{Model, memory_parts};
 use crate::sys::host::Pressure;
 use crate::text::{bytes, tr};
 use eframe::egui::{Align2, Rect, Sense, Ui, vec2};
@@ -81,6 +81,18 @@ fn show_memory(ui: &mut Ui, rect: Rect, model: &Model, colors: &Palette) {
     )
     .on_hover_text(hint);
 
+    let [apps, background, system, shared, packed] = memory_parts(&model.groups, m);
+    let about_system = format!(
+        "{}\n{} {}, {} {}.",
+        tr(
+            "The programs of macOS, and its kernel, which runs the Mac itself.",
+            "Les programmes de macOS, et son noyau, qui fait marcher le Mac lui-même.",
+        ),
+        tr("Programs:", "Programmes :"),
+        bytes(system.saturating_sub(m.system) as f32),
+        tr("kernel:", "noyau :"),
+        bytes(m.system as f32)
+    );
     let compressed = format!(
         "{}\n{} {}.",
         tr(
@@ -90,60 +102,76 @@ fn show_memory(ui: &mut Ui, rect: Rect, model: &Model, colors: &Palette) {
         tr("Holds, once unpacked:", "Contient, une fois déplié :"),
         bytes(m.compressed_original as f32)
     );
+    let free = format!(
+        "{}\n{} {}, {} {}.",
+        tr(
+            "What apps can still take. The cache holds files kept at hand, and macOS gives it back as soon as an app needs the space.",
+            "Ce que les apps peuvent encore prendre. Le cache garde des fichiers sous la main, et macOS le rend dès qu’une app a besoin de place.",
+        ),
+        tr("Cache:", "Cache :"),
+        bytes(m.cache as f32),
+        tr("empty:", "vide :"),
+        bytes(m.free as f32)
+    );
     let parts = [
         (
             tr("Apps", "Apps"),
-            m.apps,
+            apps,
             colors.blue,
+            tr("The apps you open.", "Les apps que tu ouvres."),
+        ),
+        (
+            tr("Background", "Arrière-plan"),
+            background,
+            colors.blue.lerp_to_gamma(colors.surface, 0.22),
             tr(
-                "Private memory of your apps and of background processes.",
-                "Mémoire propre à tes apps et aux processus en arrière-plan.",
+                "What runs for you without a window.",
+                "Ce qui tourne pour toi sans fenêtre.",
             ),
         ),
         (
             tr("System", "Système"),
-            m.system,
+            system,
             colors.orange,
+            about_system.as_str(),
+        ),
+        (
+            tr("Shared", "Partagé"),
+            shared,
+            colors.blue.lerp_to_gamma(colors.surface, 0.5),
             tr(
-                "Kernel, drivers and firmware. It cannot be moved or compressed.",
-                "Noyau, pilotes et firmware. Impossible à déplacer ou à compresser.",
+                "In use, but macOS does not say by which process. Often shared by several of them.",
+                "Utilisée, mais macOS ne dit pas par quel processus. Souvent partagée entre plusieurs.",
             ),
         ),
         (
             tr("Compressed", "Compressé"),
-            m.compressed,
+            packed,
             colors.aqua,
             compressed.as_str(),
         ),
         (
-            tr("Cache", "Cache"),
-            m.cache,
-            colors.cache,
-            tr(
-                "Files kept at hand. Given back as soon as an app needs the space.",
-                "Fichiers gardés sous la main. Rendu dès qu’une app a besoin de place.",
-            ),
-        ),
-        (
             tr("Free", "Libre"),
-            m.free,
+            m.cache + m.free,
             colors.free,
-            tr("Not used at all.", "Pas utilisé du tout."),
+            free.as_str(),
         ),
     ];
 
     let area = rect.with_min_y(rect.top() + 46.0);
     breakdown(ui, area, &parts, |value| bytes(value as f32), colors);
 
-    let available = bytes((m.cache + m.free) as f32);
+    let cache = bytes(m.cache as f32);
     let swap = bytes(m.swap_used as f32);
     let gpu = bytes(model.sample.gpu_memory as f32);
     let note = if tr("en", "fr") == "fr" {
         format!(
-            "{available} disponibles  ·  {swap} de swap sur le disque  ·  {gpu} actifs côté GPU"
+            "{cache} de cache compris dans Libre  ·  {swap} de swap sur le disque  ·  {gpu} actifs côté GPU"
         )
     } else {
-        format!("{available} available  ·  {swap} swapped to disk  ·  {gpu} active on the GPU")
+        format!(
+            "Free includes {cache} of cache  ·  {swap} swapped to disk  ·  {gpu} active on the GPU"
+        )
     };
     ui.painter().text(
         rect.left_bottom(),

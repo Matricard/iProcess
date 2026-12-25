@@ -1,6 +1,7 @@
 //! Turns raw samples into what the window shows: apps, history, sorting.
 
 use crate::history::History;
+use crate::sys::host::Memory;
 use crate::sys::process::{ProcKey, Process};
 use crate::sys::{Sample, apps};
 use std::cmp::Ordering;
@@ -92,8 +93,8 @@ pub struct Culprit {
 pub struct Moment {
     /// Counts up, so a moment can be followed while it gets older.
     pub id: u64,
-    /// Bytes used by apps, by the system, and by compressed memory.
-    pub memory: [f32; 3],
+    /// Bytes in use, as split by `memory_parts`.
+    pub memory: [f32; 5],
     /// Largest first, in the order of `Resource::ALL`.
     pub top: [Vec<Culprit>; 4],
 }
@@ -170,10 +171,9 @@ impl Model {
         }
         push(&mut self.cpu, sample.cpu());
         push(&mut self.gpu, sample.gpu.unwrap_or(0.0));
-        let memory = &sample.memory;
         let moment = Moment {
             id: last_id.map_or(0, |id| id + 1),
-            memory: [memory.apps, memory.system, memory.compressed].map(|part| part as f32),
+            memory: memory_parts(&self.groups, &sample.memory).map(|part| part as f32),
             top: Resource::ALL.map(|resource| culprits(&self.groups, resource)),
         };
         push(&mut self.moments, moment);
@@ -183,6 +183,22 @@ impl Model {
             .record(&self.groups, &sample.traffic, sample.totals);
         self.sample = sample;
     }
+}
+
+/// Memory in use by apps, background processes, and the system with its kernel,
+/// as the list shows them, then shared and compressed memory.
+pub fn memory_parts(groups: &[Group], memory: &Memory) -> [u64; 5] {
+    let of = |kind| {
+        let groups = groups.iter().filter(|g| g.kind == kind);
+        groups.map(|g| g.total.memory).sum()
+    };
+    [
+        of(Kind::App),
+        of(Kind::Background),
+        of(Kind::System),
+        memory.shared,
+        memory.compressed,
+    ]
 }
 
 fn group(processes: &[Process], running: &HashMap<i32, String>) -> Vec<Group> {
@@ -230,6 +246,7 @@ fn group(processes: &[Process], running: &HashMap<i32, String>) -> Vec<Group> {
                 ..main.clone()
             };
             total.memory = members.iter().map(|p| p.memory).sum();
+            total.packed = members.iter().map(|p| p.packed).sum();
             total.cpu = members.iter().map(|p| p.cpu).sum();
             total.gpu = members.iter().map(|p| p.gpu).sum();
             total.disk = members.iter().map(|p| p.disk).sum();
@@ -262,6 +279,7 @@ fn is_system_path(path: &str) -> bool {
 pub enum Column {
     Name,
     Memory,
+    Packed,
     Cpu,
     Gpu,
     Disk,
@@ -273,6 +291,7 @@ pub fn compare(column: Column, reversed: bool, a: &Process, b: &Process) -> Orde
     let order = match column {
         Column::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
         Column::Memory => b.memory.cmp(&a.memory),
+        Column::Packed => b.packed.cmp(&a.packed),
         // Sort on what is displayed, so that rows do not jump over invisible digits.
         Column::Cpu => tenths(b.cpu).cmp(&tenths(a.cpu)),
         Column::Gpu => tenths(b.gpu).cmp(&tenths(a.gpu)),

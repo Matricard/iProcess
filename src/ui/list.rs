@@ -17,8 +17,9 @@ const ROW: f32 = 30.0;
 const CLOSE: f32 = 34.0;
 const MARGIN: f32 = 20.0;
 /// Columns after the name: which one, and how wide.
-const COLUMNS: [(Column, f32); 4] = [
+const COLUMNS: [(Column, f32); 5] = [
     (Column::Memory, 168.0),
+    (Column::Packed, 92.0),
     (Column::Cpu, 72.0),
     (Column::Gpu, 72.0),
     (Column::Disk, 92.0),
@@ -397,14 +398,15 @@ impl List {
 
         // Whatever would round to nothing is a plain, quieter 0.
         let values = [
+            (process.packed >= 1024).then(|| bytes(process.packed as f32)),
             (process.cpu >= 0.0005).then(|| percent(process.cpu)),
             (process.gpu >= 0.0005).then(|| percent(process.gpu)),
             (process.disk >= 1024.0).then(|| rate(process.disk)),
         ];
-        for (cell, value) in cells[1..].iter().zip(values) {
-            let (text, ink) = value
-                .as_deref()
-                .map_or(("0", colors.ink_3), |v| (v, colors.ink));
+        for (index, (cell, value)) in cells[1..].iter().zip(values).enumerate() {
+            // Not in RAM any more, so quieter than what is.
+            let shown = if index == 0 { colors.ink_2 } else { colors.ink };
+            let (text, ink) = value.as_deref().map_or(("0", colors.ink_3), |v| (v, shown));
             right_text(p, cell.right(), y, text, regular(13.0), ink);
         }
 
@@ -466,8 +468,15 @@ fn title(column: Column) -> (&'static str, &'static str) {
         Column::Memory => (
             tr("Real memory", "Mémoire réelle"),
             tr(
-                "Everything the app costs: RAM, compressed, swapped and GPU memory.",
-                "Tout ce que l’app coûte : RAM, compressé, swap et mémoire GPU.",
+                "What it holds in RAM right now, GPU memory included. This is about what closing it gives back.",
+                "Ce qu’elle occupe dans la RAM maintenant, GPU compris. C’est à peu près ce que tu récupères en la fermant.",
+            ),
+        ),
+        Column::Packed => (
+            tr("Compressed", "Compressé"),
+            tr(
+                "Idle memory that macOS compressed or moved to the SSD, at its original size. It takes little or no RAM.",
+                "Mémoire inactive que macOS a compressée ou mise sur le SSD, à sa taille d’origine. Elle prend peu ou pas de RAM.",
             ),
         ),
         Column::Cpu => (
