@@ -10,6 +10,7 @@ pub mod models;
 pub mod process;
 pub mod traffic;
 
+use crate::history::Totals;
 use host::{Host, Memory};
 use process::{Process, ProcessReader};
 use std::sync::{Arc, Mutex};
@@ -31,8 +32,8 @@ pub struct Sample {
     /// Startup disk, in bytes: free, total.
     pub disk_space: (u64, u64),
     pub threads: u32,
-    /// Bytes written to all drives since the Mac started.
-    pub written: u64,
+    /// Whole Mac, since it started.
+    pub totals: Totals,
     pub traffic: Traffic,
     pub processes: Vec<Process>,
 }
@@ -44,12 +45,12 @@ impl Sample {
 }
 
 /// When, disk bytes, network bytes. Cumulative since boot.
-type Totals = (Instant, (u64, u64), (u64, u64));
+type Counters = (Instant, (u64, u64), (u64, u64));
 
 pub struct Sampler {
     host: Host,
     processes: ProcessReader,
-    previous: Option<Totals>,
+    previous: Option<Counters>,
     traffic: Arc<Mutex<Traffic>>,
 }
 
@@ -85,6 +86,7 @@ impl Sampler {
         let mut memory = self.host.memory();
         let models = processes.iter().filter_map(|p| p.model.as_ref());
         memory.claim_models(models.map(|m| m.memory).sum(), gpu.memory);
+        let (swap, upkeep) = iokit::read_file_system();
         Sample {
             memory,
             gpu_memory: gpu.memory,
@@ -94,7 +96,12 @@ impl Sampler {
             network: network_rate,
             disk_space: host::disk_space(),
             threads: self.host.threads(),
-            written: disk.1,
+            totals: Totals {
+                received: network.0,
+                written: disk.1,
+                swap,
+                upkeep,
+            },
             traffic: self.traffic.lock().unwrap().clone(),
             processes,
         }

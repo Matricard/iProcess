@@ -1,18 +1,17 @@
-//! What each app downloaded and wrote to the SSD, day by day.
+//! What the Mac and each app downloaded and wrote to the SSD, one startup of
+//! the Mac after the other.
 //!
-//! Only writing is kept: reading does not wear an SSD. The history stays on
-//! this Mac, in one small text file.
+//! macOS counts for the whole Mac, but starts again from zero at each startup,
+//! so the last figures of every startup are kept. Only writing is kept: reading
+//! does not wear an SSD. The history stays on this Mac, in one small text file.
 
 use crate::model::Group;
 use crate::storage;
 use crate::sys::process::ProcKey;
 use crate::sys::traffic::{self, Traffic};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
-
-/// Days kept, today included.
-pub const DAYS: i64 = 30;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
@@ -22,21 +21,72 @@ pub struct Usage {
     pub written: u64,
 }
 
-#[derive(Default)]
-struct Day {
+/// Bytes of the whole Mac, macOS included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Totals {
+    pub received: u64,
+    pub written: u64,
+    /// Part of `written`: memory that did not fit in RAM.
+    pub swap: u64,
+    /// Part of `written`: bookkeeping of the file system.
+    pub upkeep: u64,
+}
+
+impl Totals {
+    /// Combines each figure with its counterpart.
+    fn with(self, other: Self, mix: impl Fn(u64, u64) -> u64) -> Self {
+        Self {
+            received: mix(self.received, other.received),
+            written: mix(self.written, other.written),
+            swap: mix(self.swap, other.swap),
+            upkeep: mix(self.upkeep, other.upkeep),
+        }
+    }
+
+    fn format(self) -> String {
+        let Self {
+            received,
+            written,
+            swap,
+            upkeep,
+        } = self;
+        format!("{received},{written},{swap},{upkeep}")
+    }
+
+    fn parse(text: &str) -> Self {
+        let mut numbers = text.split(',').map(|n| n.parse().unwrap_or(0));
+        let mut next = || numbers.next().unwrap_or(0);
+        Self {
+            received: next(),
+            written: next(),
+            swap: next(),
+            upkeep: next(),
+        }
+    }
+}
+
+/// From one startup of the Mac to the next.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Session {
+    /// Given by macOS, new at each startup.
+    id: String,
+    /// Seconds since 1970.
+    start: i64,
+    totals: Totals,
+    /// Part of the totals the user cleared, and when.
+    cleared: Option<(i64, Totals)>,
     apps: HashMap<String, Usage>,
-    /// Written by the whole Mac, macOS included.
-    written: u64,
 }
 
 #[derive(Default)]
 pub struct History {
     file: Option<PathBuf>,
-    days: BTreeMap<i64, Day>,
+    /// Oldest first. The last one is the current one.
+    sessions: Vec<Session>,
     /// Counters at the previous reading. None before the first one.
     written: Option<HashMap<ProcKey, u64>>,
     received: HashMap<String, u64>,
-    device: u64,
+    totals: Totals,
     /// Name and path of the app each PID belongs to, or last belonged to.
     owners: HashMap<i32, (String, String)>,
 }
@@ -45,22 +95,38 @@ pub struct History {
 #[derive(Debug, Default)]
 pub struct Summary {
     pub apps: Vec<(String, Usage)>,
-    pub downloaded: u64,
     /// By the whole Mac.
-    pub written: u64,
-    /// Part of `written` that belongs to no app: macOS itself, mostly.
-    pub written_by_others: u64,
-    /// First day that holds something.
-    pub since: Option<i64>,
+    pub totals: Totals,
+    /// Received by no app we know of.
+    pub received_by_others: u64,
+    /// Written by the apps we know of.
+    pub written_by_apps: u64,
+    /// Seconds since 1970.
+    pub since: i64,
 }
 
 impl History {
-    pub fn load() -> Self {
+    /// `id` and `start` tell which startup of the Mac this is.
+    pub fn load(id: String, start: i64) -> Self {
         let file = storage::file("history.tsv");
         let text = storage::read(file.as_deref());
         Self {
             file,
-            days: parse(&text),
+            ..Self::resume(&text, id, start)
+        }
+    }
+
+    fn resume(text: &str, id: String, start: i64) -> Self {
+        let mut sessions = parse(text);
+        if sessions.last().is_none_or(|s| s.id != id) {
+            sessions.push(Session {
+                id,
+                start,
+                ..Default::default()
+            });
+        }
+        Self {
+            sessions,
             ..Default::default()
         }
     }
@@ -69,20 +135,28 @@ impl History {
         let Some(file) = &self.file else {
             return Ok(());
         };
-        storage::write(file, &format(&self.days))
+        storage::write(file, &format(&self.sessions))
     }
 
-    pub fn clear(&mut self) {
-        self.days.clear();
+    pub fn clear(&mut self, now: i64) {
+        if let Some(mut session) = self.sessions.pop() {
+            session.apps.clear();
+            session.cleared = Some((now, session.totals));
+            self.sessions = vec![session];
+        }
     }
 
-    /// Adds what changed since the previous call. `device` counts all bytes
-    /// written to the drives since the Mac started.
-    pub fn record(&mut self, today: i64, groups: &[Group], traffic: &Traffic, device: u64) {
+    /// Adds what changed since the previous call. `totals` are the counters of
+    /// macOS, which start at zero with the Mac.
+    pub fn record(&mut self, groups: &[Group], traffic: &Traffic, totals: Totals) {
+        if self.sessions.is_empty() {
+            self.sessions.push(Session::default());
+        }
+        let session = self.sessions.last_mut().unwrap();
         let mut written = HashMap::new();
-        let mut added: Vec<((String, String), u64, u64)> = Vec::new();
+        let mut apps: HashMap<(&str, &str), u64> = HashMap::new();
         for group in groups {
-            let mut bytes = 0;
+            let bytes = apps.entry((&group.name, &group.path)).or_default();
             for process in &group.members {
                 let owner = (group.name.clone(), group.path.clone());
                 self.owners.insert(process.key.pid, owner);
@@ -90,13 +164,24 @@ impl History {
                     continue;
                 }
                 written.insert(process.key, process.written);
-                if let Some(before) = &self.written {
-                    // A process we did not know started since: all of it is new.
-                    let before = before.get(&process.key).copied().unwrap_or(0);
-                    bytes += process.written.saturating_sub(before);
-                }
+                // A process we did not know started since: all of it is new.
+                let before = self.written.as_ref().and_then(|w| w.get(&process.key));
+                *bytes += process.written.saturating_sub(before.copied().unwrap_or(0));
             }
-            added.push(((group.name.clone(), group.path.clone()), 0, bytes));
+        }
+        let first = self.written.is_none();
+        for ((name, path), bytes) in apps {
+            if bytes == 0 || first && session.cleared.is_some() {
+                continue;
+            }
+            let app = session.apps.entry(name.to_owned()).or_default();
+            path.clone_into(&mut app.path);
+            app.written = if first {
+                // Catches up with what running apps wrote without iProcess.
+                app.written.max(bytes)
+            } else {
+                app.written + bytes
+            };
         }
         for (process, bytes) in &traffic.received {
             let before = self.received.get(process).copied().unwrap_or(0);
@@ -110,44 +195,47 @@ impl History {
                 continue;
             }
             if let Some((name, pid)) = traffic::split(process) {
-                let owner = self.owners.get(&pid).cloned();
-                let owner = owner.unwrap_or_else(|| (name.to_owned(), String::new()));
-                added.push((owner, bytes, 0));
+                let (name, path) = match self.owners.get(&pid) {
+                    Some((name, path)) => (name.as_str(), path.as_str()),
+                    None => (name, ""),
+                };
+                let app = session.apps.entry(name.to_owned()).or_default();
+                app.downloaded += bytes;
+                if !path.is_empty() {
+                    path.clone_into(&mut app.path);
+                }
             }
         }
-
-        self.days.retain(|day, _| *day > today - DAYS);
-        let day = self.days.entry(today).or_default();
-        for ((name, path), downloaded, bytes) in added {
-            if downloaded + bytes == 0 {
-                continue;
-            }
-            let app = day.apps.entry(name).or_default();
-            app.downloaded += downloaded;
-            app.written += bytes;
-            if !path.is_empty() {
-                app.path = path;
-            }
-        }
-        if self.written.is_some() {
-            day.written += device.saturating_sub(self.device);
-        }
-        self.device = device;
+        // A counter shrinks when a drive or a network adapter is unplugged.
+        let new = if first {
+            totals.with(session.totals, |now, known| now.saturating_sub(known))
+        } else {
+            totals.with(self.totals, u64::saturating_sub)
+        };
+        session.totals = session.totals.with(new, |known, new| known + new);
+        self.totals = totals;
         self.written = Some(written);
         self.received.clone_from(&traffic.received);
     }
 
-    /// Adds up the last `days` days, today included.
-    pub fn summary(&self, today: i64, days: i64) -> Summary {
-        let mut summary = Summary::default();
-        let mut apps: HashMap<&str, Usage> = HashMap::new();
-        for (number, day) in self.days.range(today - days + 1..) {
-            if !day.apps.is_empty() {
-                summary.since.get_or_insert(*number);
-            }
-            summary.written += day.written;
-            for (name, usage) in &day.apps {
-                let app = apps.entry(name).or_default();
+    /// Everything since the Mac started.
+    pub fn since_startup(&self) -> Summary {
+        self.sessions.last().map_or_else(Summary::default, |s| {
+            let apps = s.apps.iter().map(|(n, u)| (n.clone(), u.clone()));
+            summary(apps.collect(), s.totals, s.start)
+        })
+    }
+
+    /// Everything known, all startups together.
+    pub fn complete(&self) -> Summary {
+        let mut totals = Totals::default();
+        let mut apps: HashMap<String, Usage> = HashMap::new();
+        for session in &self.sessions {
+            let cleared = session.cleared.map_or(Totals::default(), |(_, c)| c);
+            let kept = session.totals.with(cleared, u64::saturating_sub);
+            totals = totals.with(kept, |sum, more| sum + more);
+            for (name, usage) in &session.apps {
+                let app = apps.entry(name.clone()).or_default();
                 app.downloaded += usage.downloaded;
                 app.written += usage.written;
                 if !usage.path.is_empty() {
@@ -155,90 +243,87 @@ impl History {
                 }
             }
         }
-        summary.downloaded = apps.values().map(|a| a.downloaded).sum();
-        let by_apps = apps.values().map(|a| a.written).sum();
-        summary.written = summary.written.max(by_apps);
-        summary.written_by_others = summary.written - by_apps;
-        summary.apps = apps.into_iter().map(|(n, u)| (n.to_owned(), u)).collect();
-        summary
+        let since = self.sessions.first().map_or(0, |s| {
+            s.cleared.map_or(s.start, |(cleared_at, _)| cleared_at)
+        });
+        summary(apps, totals, since)
     }
 }
 
-/// What the apps open now have written since each was launched, and the whole
-/// Mac since it started. macOS shows nobody but itself the share of each of its
-/// own processes, so that part stays in one piece.
-pub fn since_start(groups: &[Group], device: u64) -> Summary {
-    let mut apps: HashMap<&str, Usage> = HashMap::new();
-    for group in groups {
-        let app = apps.entry(&group.name).or_default();
-        app.path.clone_from(&group.path);
-        app.written += group.members.iter().map(|p| p.written).sum::<u64>();
-    }
-    let by_apps = apps.values().map(|a| a.written).sum();
-    let written = device.max(by_apps);
+fn summary(apps: HashMap<String, Usage>, mac: Totals, since: i64) -> Summary {
+    let received: u64 = apps.values().map(|a| a.downloaded).sum();
+    let written = apps.values().map(|a| a.written).sum();
+    let totals = Totals {
+        received: mac.received.max(received),
+        written: mac.written.max(written),
+        ..mac
+    };
     Summary {
-        apps: apps.into_iter().map(|(n, u)| (n.to_owned(), u)).collect(),
-        written,
-        written_by_others: written - by_apps,
-        ..Default::default()
+        apps: apps.into_iter().collect(),
+        totals,
+        received_by_others: totals.received - received,
+        written_by_apps: written,
+        since,
     }
 }
 
-/// Days since 1970 on the user's own calendar.
-pub fn today() -> i64 {
-    unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut local: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&now, &mut local);
-        (now + local.tm_gmtoff).div_euclid(86_400)
-    }
-}
-
-/// One line per day and app: day, downloaded, written, name, path. The line
-/// without a name holds the whole Mac.
-fn format(days: &BTreeMap<i64, Day>) -> String {
+/// A line for each startup, followed by one line per app.
+fn format(sessions: &[Session]) -> String {
     let clean = |text: &str| text.replace(['\t', '\n', '\r'], " ");
     let mut text = String::new();
-    for (number, day) in days {
-        text += &format!("{number}\t0\t{}\t\t\n", day.written);
-        for (name, usage) in &day.apps {
-            let (name, path) = (clean(name), clean(&usage.path));
-            let Usage {
-                downloaded,
-                written,
-                ..
-            } = usage;
-            text += &format!("{number}\t{downloaded}\t{written}\t{name}\t{path}\n");
+    for session in sessions {
+        let (at, cleared) = session.cleared.unwrap_or_default();
+        text += &format!(
+            "startup\t{}\t{}\t{}\t{at}\t{}\n",
+            session.id,
+            session.start,
+            session.totals.format(),
+            cleared.format()
+        );
+        for (name, usage) in &session.apps {
+            text += &format!(
+                "app\t{}\t{}\t{}\t{}\n",
+                usage.downloaded,
+                usage.written,
+                clean(name),
+                clean(&usage.path)
+            );
         }
     }
     text
 }
 
 /// Skips lines it does not understand.
-fn parse(text: &str) -> BTreeMap<i64, Day> {
-    let mut days: BTreeMap<i64, Day> = BTreeMap::new();
-    let line = |line: &str| {
-        let mut fields = line.split('\t');
-        let number: i64 = fields.next()?.parse().ok()?;
-        let downloaded = fields.next()?.parse().ok()?;
-        let written = fields.next()?.parse().ok()?;
-        let (name, path) = (fields.next()?, fields.next()?.to_owned());
-        Some((number, name.to_owned(), path, downloaded, written))
-    };
-    for (number, name, path, downloaded, written) in text.lines().filter_map(line) {
-        let day = days.entry(number).or_default();
-        if name.is_empty() {
-            day.written = written;
-        } else {
-            let usage = Usage {
-                path,
-                downloaded,
-                written,
-            };
-            day.apps.insert(name, usage);
+fn parse(text: &str) -> Vec<Session> {
+    let mut sessions: Vec<Session> = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let number = |index: usize| fields[index].parse::<u64>().unwrap_or(0);
+        match fields[..] {
+            ["startup", id, start, totals, at, cleared] => {
+                let at = at.parse().unwrap_or(0);
+                sessions.push(Session {
+                    id: id.to_owned(),
+                    start: start.parse().unwrap_or(0),
+                    totals: Totals::parse(totals),
+                    cleared: (at != 0).then(|| (at, Totals::parse(cleared))),
+                    apps: HashMap::new(),
+                });
+            }
+            ["app", _, _, name, path] => {
+                if let Some(session) = sessions.last_mut() {
+                    let usage = Usage {
+                        path: path.to_owned(),
+                        downloaded: number(1),
+                        written: number(2),
+                    };
+                    session.apps.insert(name.to_owned(), usage);
+                }
+            }
+            _ => {}
         }
     }
-    days
+    sessions
 }
 
 #[cfg(test)]
@@ -276,50 +361,90 @@ mod tests {
         }
     }
 
+    fn mac(received: u64, written: u64) -> Totals {
+        // Swap and upkeep follow the same path as the others.
+        Totals {
+            received,
+            written,
+            swap: written / 2,
+            upkeep: written / 10,
+        }
+    }
+
     fn usage(summary: &Summary, name: &str) -> (u64, u64) {
         let found = summary.apps.iter().find(|(n, _)| n == name);
         found.map_or((0, 0), |(_, u)| (u.downloaded, u.written))
     }
 
     #[test]
-    fn counts_only_what_is_new() {
-        let mut history = History::default();
+    fn follows_apps_and_the_mac() {
+        let mut history = History::resume("", "A".into(), 100);
         let web = |written| app("Web", &[(1, written)]);
-        history.record(9, &[web(500)], &traffic(false, &[("web.1", 900)]), 10_000);
-        assert!(history.summary(9, 1).apps.is_empty());
+        let before = traffic(false, &[("web.1", 900)]);
+        history.record(&[web(500)], &before, mac(7_000, 9_000));
+        let summary = history.since_startup();
+        // What it wrote before is known, what it downloaded is not.
+        assert_eq!(usage(&summary, "Web"), (0, 500));
+        assert_eq!(summary.totals, mac(7_000, 9_000));
+        assert_eq!(summary.received_by_others, 7_000);
+        assert_eq!(summary.written_by_apps, 500);
+        assert_eq!(summary.since, 100);
 
-        // More from a known process, all of a new helper, and the rest is macOS.
+        // More from a known process, and all of a new helper.
         let grown = app("Web", &[(1, 530), (2, 70)]);
         let now = traffic(true, &[("web.1", 950), ("helper.2", 8)]);
-        history.record(9, &[grown], &now, 10_250);
-        let summary = history.summary(9, 1);
-        assert_eq!(usage(&summary, "Web"), (58, 100));
-        assert_eq!((summary.written, summary.written_by_others), (250, 150));
+        history.record(&[grown], &now, mac(7_100, 9_250));
+        assert_eq!(usage(&history.since_startup(), "Web"), (58, 600));
 
-        // Traffic of a process that just ended still goes to its app.
+        // Traffic of a process that just ended still goes to its app, and an
+        // unplugged drive takes nothing away.
         let now = traffic(true, &[("web.1", 950), ("helper.2", 10), ("curl.7", 5)]);
-        history.record(9, &[web(530)], &now, 10_250);
-        let summary = history.summary(9, 1);
-        assert_eq!(usage(&summary, "Web"), (60, 100));
+        history.record(&[web(530)], &now, mac(7_200, 40));
+        let summary = history.since_startup();
+        assert_eq!(usage(&summary, "Web"), (60, 600));
         assert_eq!(usage(&summary, "curl"), (5, 0));
+        assert_eq!(summary.totals, mac(7_200, 9_250));
     }
 
     #[test]
-    fn periods_and_storage() {
-        let mut history = History::default();
-        for (day, written) in [(1, 0), (2, 10), (30, 30), (31, 60)] {
-            history.record(day, &[app("A\tB", &[(1, written)])], &traffic(true, &[]), 0);
-        }
-        // Day 1 is out: only 30 days are kept.
-        assert_eq!(history.days.keys().copied().min(), Some(2));
-        assert_eq!(usage(&history.summary(31, 1), "A\tB").1, 30);
-        assert_eq!(usage(&history.summary(31, 7), "A\tB").1, 50);
-        assert_eq!(usage(&history.summary(31, 30), "A\tB").1, 60);
-        assert_eq!(history.summary(31, 7).since, Some(30));
+    fn startups_add_up() {
+        let quiet = traffic(true, &[]);
+        let mut first = History::resume("", "A".into(), 100);
+        first.record(&[app("A\tB", &[(1, 50)])], &quiet, mac(600, 4_000));
 
-        let text = format(&history.days);
-        let read = parse(&(text.clone() + "garbage\n1\tx\n"));
-        assert_eq!(read[&31].apps["A B"].written, 30);
-        assert_eq!(read.len(), history.days.len());
+        // iProcess reopens during the same startup: nothing counts twice.
+        let text = format(&first.sessions) + "garbage\nstartup\tx\n";
+        let mut again = History::resume(&text, "A".into(), 100);
+        again.record(&[app("A B", &[(1, 80)])], &quiet, mac(650, 4_100));
+        assert_eq!(again.complete().totals, mac(650, 4_100));
+        assert_eq!(usage(&again.complete(), "A B"), (0, 80));
+
+        // The Mac restarts: its counters are back to zero.
+        let mut next = History::resume(&format(&again.sessions), "B".into(), 900);
+        next.record(&[app("A B", &[(1, 5)])], &quiet, mac(20, 30));
+        assert_eq!(next.since_startup().totals, mac(20, 30));
+        assert_eq!(next.since_startup().since, 900);
+        assert_eq!(usage(&next.since_startup(), "A B"), (0, 5));
+        assert_eq!(next.complete().totals, mac(670, 4_130));
+        assert_eq!(next.complete().since, 100);
+        assert_eq!(usage(&next.complete(), "A B"), (0, 85));
+    }
+
+    #[test]
+    fn clearing_lasts() {
+        let quiet = traffic(true, &[]);
+        let mut history = History::resume("", "A".into(), 100);
+        history.record(&[app("Web", &[(1, 50)])], &quiet, mac(600, 4_000));
+        history.clear(500);
+        assert_eq!(history.complete().totals, mac(0, 0));
+
+        let mut again = History::resume(&format(&history.sessions), "A".into(), 100);
+        again.record(&[app("Web", &[(1, 60)])], &quiet, mac(610, 4_020));
+        again.record(&[app("Web", &[(1, 64)])], &quiet, mac(610, 4_020));
+        let summary = again.complete();
+        assert_eq!((summary.totals, summary.since), (mac(10, 20), 500));
+        assert_eq!(usage(&summary, "Web"), (0, 4));
+        // The counters of macOS itself cannot be cleared.
+        assert_eq!(again.since_startup().totals, mac(610, 4_020));
     }
 }

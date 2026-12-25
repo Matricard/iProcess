@@ -16,7 +16,7 @@ use crate::sys::kill::{self, Method};
 use crate::sys::machine::Machine;
 use crate::sys::process::{ProcKey, Process};
 use crate::sys::{Sampler, apps};
-use crate::text::{bytes, tr};
+use crate::text::{bytes, now, tr};
 use eframe::egui::{
     self, Align, CentralPanel, CornerRadius, Frame, Key, Layout, Margin, Modifiers, Panel, Rangef,
     Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, ViewportCommand, WindowLevel, vec2,
@@ -119,11 +119,12 @@ fn small_footprint() -> eframe::egui_wgpu::WgpuConfiguration {
 impl App {
     fn new(ctx: &egui::Context) -> Self {
         theme::install(ctx);
+        let machine = Machine::read();
         let settings = Settings::load();
         apply(ctx, &settings);
         let model = Arc::new(Mutex::new(Model {
             wanted_interval: settings.interval,
-            history: History::load(),
+            history: History::load(machine.session.clone(), machine.started()),
             ..Default::default()
         }));
         let (shared, ctx) = (model.clone(), ctx.clone());
@@ -148,7 +149,7 @@ impl App {
         });
         Self {
             model,
-            machine: Machine::read(),
+            machine,
             page: settings.start,
             settings,
             timeline: Timeline::default(),
@@ -527,8 +528,8 @@ impl eframe::App for App {
                     .timeline
                     .show(ui, &model, &self.machine, &mut self.icons),
                 Page::History => {
-                    if self.usages.show(ui, &model, &self.machine, &mut self.icons) {
-                        model.history.clear();
+                    if self.usages.show(ui, &model.history, &mut self.icons) {
+                        model.history.clear(now());
                         save(&model.history);
                     }
                     None

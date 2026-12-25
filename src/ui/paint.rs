@@ -1,9 +1,9 @@
 //! Small drawing helpers shared by the views.
 
-use super::theme::{Palette, regular};
+use super::theme::{Palette, regular, semibold};
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, FontId, Painter, Pos2, Rect, Response, Role, Sense, Shape,
-    Stroke, Ui, WidgetInfo,
+    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Painter, Pos2, Rect, Response, Role,
+    Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo,
     epaint::text::{LayoutJob, TextWrapping},
     pos2, vec2,
 };
@@ -85,6 +85,61 @@ pub fn area(p: &Painter, rect: Rect, curve: &Curve) {
     }
     p.add(Shape::mesh(mesh));
     p.line(points, Stroke::new(1.75, curve.color));
+}
+
+/// Name, value, color and explanation of one part of a whole.
+pub type Part<'a> = (&'a str, u64, Color32, &'a str);
+
+/// A bar split between the parts of a whole, above their names and values.
+pub fn breakdown(
+    ui: &mut Ui,
+    rect: Rect,
+    parts: &[Part],
+    format: fn(u64) -> String,
+    colors: &Palette,
+) {
+    let bar = Rect::from_min_size(rect.left_top(), vec2(rect.width(), 18.0));
+    let whole = parts.iter().map(|part| part.1).sum::<u64>().max(1);
+    let gap = 2.0;
+    let space = bar.width() - gap * (parts.len() - 1) as f32;
+    let column = rect.width() / parts.len() as f32;
+    let mut x = bar.left();
+    for (index, (name, value, color, about)) in parts.iter().enumerate() {
+        let width = space * (*value as f64 / whole as f64) as f32;
+        let segment = Rect::from_min_size(pos2(x, bar.top()), vec2(width, bar.height()));
+        let mut corners = CornerRadius::ZERO;
+        if index == 0 {
+            (corners.nw, corners.sw) = (4, 4);
+        }
+        if index == parts.len() - 1 {
+            (corners.ne, corners.se) = (4, 4);
+        }
+        let value = format(*value);
+        let tip = format!("{name} : {value}\n{about}");
+        let spot = pos2(rect.left() + column * index as f32, bar.bottom() + 12.0);
+        let swatch = Rect::from_min_size(spot + vec2(0.0, 3.0), vec2(9.0, 9.0));
+        let p = ui.painter();
+        p.rect_filled(segment, corners, *color);
+        p.rect_filled(swatch, 2.0, *color);
+        if *color == colors.free {
+            // Too close to the background to be seen without an outline.
+            let line = Stroke::new(1.0, colors.ink_3);
+            p.rect_stroke(swatch, 2.0, line, StrokeKind::Inside);
+        }
+        let text = |y: f32, text: &str, font, ink| {
+            let at = spot + vec2(14.0, y);
+            p.text(at, Align2::LEFT_TOP, text, font, ink);
+        };
+        text(0.0, name, regular(12.0), colors.ink_2);
+        text(15.0, &value, semibold(13.0), colors.ink);
+
+        let legend = Rect::from_min_size(spot, vec2(column - 4.0, 34.0));
+        for (kind, area) in [("segment", segment), ("legend", legend)] {
+            let id = ui.scope_id().with((kind, index));
+            ui.interact(area, id, Sense::hover()).on_hover_text(&tip);
+        }
+        x += width + gap;
+    }
 }
 
 /// One choice among a few, side by side. Returns the one that was clicked.

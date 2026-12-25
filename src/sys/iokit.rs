@@ -65,6 +65,18 @@ impl IoObject {
         }
     }
 
+    /// What an APFS volume is for.
+    fn has_role(&self, role: &str) -> bool {
+        let roles = self.property("Role");
+        let roles = roles.and_then(|r| r.downcast_into::<CFArray>());
+        roles.is_some_and(|roles| {
+            roles.iter().any(|item| {
+                let item = unsafe { CFType::wrap_under_get_rule(*item) };
+                item.downcast::<CFString>().is_some_and(|name| name == role)
+            })
+        })
+    }
+
     fn dictionary(&self, key: &'static str) -> Option<CFDictionary<CFString, CFType>> {
         let dict = self.property(key)?.downcast_into::<CFDictionary>()?;
         Some(unsafe { CFDictionary::wrap_under_get_rule(dict.as_concrete_TypeRef()) })
@@ -148,6 +160,27 @@ pub fn gpu_cores() -> Option<u64> {
         let count = gpu.property("gpu-core-count")?.downcast::<CFNumber>()?;
         u64::try_from(count.to_i64()?).ok()
     })
+}
+
+/// Bytes APFS wrote since boot: (swap, its own bookkeeping).
+pub fn read_file_system() -> (u64, u64) {
+    let sum = |objects: Option<IoIter>, key: &'static str, keep: fn(&IoObject) -> bool| {
+        let objects = objects.into_iter().flatten().filter(keep);
+        let values = objects.filter_map(|o| number(&o.dictionary("Statistics")?, key));
+        values.sum()
+    };
+    (
+        sum(
+            services(c"AppleAPFSVolume"),
+            "Bytes written to block device",
+            |volume| volume.has_role("VM"),
+        ),
+        sum(
+            services(c"AppleAPFSContainer"),
+            "Metadata: Number of bytes written",
+            |_| true,
+        ),
+    )
 }
 
 /// Name of the internal drive.

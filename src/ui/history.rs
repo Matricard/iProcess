@@ -1,12 +1,10 @@
 //! History page: what each app downloaded and wrote to the SSD.
 
 use super::icons::Icons;
-use super::paint::{chevron, right_text, segments, text_in};
+use super::paint::{breakdown, chevron, right_text, segments, text_in};
 use super::theme::{Palette, palette, regular, semibold};
-use crate::history::{DAYS, Summary, Usage, since_start, today};
-use crate::model::Model;
-use crate::sys::machine::Machine;
-use crate::text::{date, tr, volume};
+use crate::history::{History, Summary, Usage};
+use crate::text::{date, now, tr, volume};
 use eframe::egui::{
     Align2, Color32, CursorIcon, Rect, Role, ScrollArea, Sense, Stroke, Ui, WidgetInfo, pos2, vec2,
 };
@@ -14,7 +12,9 @@ use std::time::{Duration, Instant};
 
 const MARGIN: f32 = 20.0;
 const ROW: f32 = 38.0;
-const HEAD: f32 = 126.0;
+const HEAD: f32 = 122.0;
+/// Where the writes come from.
+const SOURCES: f32 = 78.0;
 const COLUMN: f32 = 250.0;
 const VALUE: f32 = 80.0;
 
@@ -50,47 +50,23 @@ impl Measure {
     }
 }
 
+#[derive(Default)]
 pub struct Usages {
-    /// None goes back to when the Mac started.
-    days: Option<i64>,
+    /// All startups of the Mac, or only the current one.
+    complete: bool,
     sort: Measure,
     /// Set by a first click on "Clear": a second one is needed.
     clearing: Option<Instant>,
 }
 
-impl Default for Usages {
-    fn default() -> Self {
-        Self {
-            days: Some(1),
-            sort: Measure::default(),
-            clearing: None,
-        }
-    }
-}
-
 impl Usages {
     /// Returns whether the user wants to clear the history.
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        model: &Model,
-        machine: &Machine,
-        icons: &mut Icons,
-    ) -> bool {
+    pub fn show(&mut self, ui: &mut Ui, history: &History, icons: &mut Icons) -> bool {
         let colors = palette(ui);
-        let mut summary = match self.days {
-            Some(days) => model.history.summary(today(), days),
-            None => since_start(&model.groups, model.sample.written),
-        };
-        // Downloads are only known from the moment iProcess opens.
-        let measures = match self.days {
-            Some(_) => &Measure::ALL[..],
-            None => &Measure::ALL[1..],
-        };
-        let sort = if measures.contains(&self.sort) {
-            self.sort
+        let mut summary = if self.complete {
+            history.complete()
         } else {
-            Measure::Written
+            history.since_startup()
         };
         // Too small to be displayed as anything but zero.
         summary
@@ -98,28 +74,24 @@ impl Usages {
             .retain(|(_, u)| u.downloaded.max(u.written) >= 1000);
         summary.apps.sort_by(|(a, x), (b, y)| {
             let by = |m: Measure| m.of(y).cmp(&m.of(x));
-            let other = match sort {
+            let other = match self.sort {
                 Measure::Downloaded => Measure::Written,
                 Measure::Written => Measure::Downloaded,
             };
-            by(sort).then(by(other)).then(a.cmp(b))
+            by(self.sort).then(by(other)).then(a.cmp(b))
         });
 
         let area = ui.max_rect();
         let (head, list) = area.split_top_bottom_at_y(area.top() + HEAD);
         let inner = head.shrink2(vec2(MARGIN, 18.0));
         self.show_periods(ui, inner, &colors);
-        show_totals(ui, inner, &summary, measures, &colors);
-        let clear = match self.days {
-            Some(_) => !summary.apps.is_empty() && self.show_clear(ui, inner, &colors),
-            None => {
-                show_pace(ui, inner, summary.written, machine.uptime(), &colors);
-                false
-            }
-        };
+        show_totals(ui, inner, &summary, &colors);
+        let clear = self.complete && self.show_clear(ui, inner, &colors);
+        let (sources, list) = list.split_top_bottom_at_y(list.top() + SOURCES);
+        show_sources(ui, sources.shrink2(vec2(MARGIN, 0.0)), &summary, &colors);
 
         let (header, rows) = list.split_top_bottom_at_y(list.top() + 28.0);
-        self.show_header(ui, header, measures, sort, &colors);
+        self.show_header(ui, header, &colors);
         if summary.apps.is_empty() {
             ui.painter().text(
                 rows.center_top() + vec2(0.0, 60.0),
@@ -144,7 +116,7 @@ impl Usages {
                 .id_salt("history")
                 .show_rows(ui, ROW, summary.apps.len(), |ui, range| {
                     for (name, usage) in &summary.apps[range] {
-                        show_row(ui, name, usage, measures, largest, icons, &colors);
+                        show_row(ui, name, usage, largest, icons, &colors);
                     }
                 });
         });
@@ -152,17 +124,14 @@ impl Usages {
     }
 
     fn show_periods(&mut self, ui: &mut Ui, inner: Rect, colors: &Palette) {
-        let choices = [
-            (Some(1), tr("Today", "Aujourd’hui")),
-            (Some(7), tr("7 days", "7 jours")),
-            (Some(DAYS), tr("30 days", "30 jours")),
-            (None, tr("Since startup", "Depuis l’allumage")),
+        let names = [
+            tr("Since startup", "Depuis l’allumage"),
+            tr("Complete history", "Historique complet"),
         ];
-        let names = choices.map(|(_, name)| name);
-        let active = choices.iter().position(|(days, _)| *days == self.days);
-        let tabs = Rect::from_min_size(inner.min, vec2(410.0, 30.0));
+        let active = Some(usize::from(self.complete));
+        let tabs = Rect::from_min_size(inner.min, vec2(290.0, 30.0));
         if let Some(index) = segments(ui, tabs, "period", &names, active, colors) {
-            self.days = choices[index].0;
+            self.complete = index == 1;
             self.clearing = None;
         }
     }
@@ -203,14 +172,7 @@ impl Usages {
         sure
     }
 
-    fn show_header(
-        &mut self,
-        ui: &mut Ui,
-        rect: Rect,
-        measures: &[Measure],
-        sort: Measure,
-        colors: &Palette,
-    ) {
+    fn show_header(&mut self, ui: &mut Ui, rect: Rect, colors: &Palette) {
         let y = rect.center().y;
         let p = ui.painter();
         p.hline(rect.x_range(), rect.top(), Stroke::new(1.0, colors.line));
@@ -222,10 +184,9 @@ impl Usages {
             regular(12.0),
             colors.ink_2,
         );
-        for measure in measures.iter().copied() {
-            let index = measure as usize;
+        for (index, measure) in Measure::ALL.into_iter().enumerate() {
             let cell = cell(rect, index);
-            let active = sort == measure;
+            let active = self.sort == measure;
             let response = ui
                 .interact(cell, ui.scope_id().with(("sort", index)), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
@@ -249,27 +210,30 @@ impl Usages {
 }
 
 /// The two figures of the period, above their columns.
-fn show_totals(
-    ui: &mut Ui,
-    inner: Rect,
-    summary: &Summary,
-    measures: &[Measure],
-    colors: &Palette,
-) {
-    let others = format!(
-        "{} {}",
-        volume(summary.written_by_others),
-        tr("of it by macOS and others", "par macOS et autres")
-    );
-    let since = summary.since.map_or(String::new(), |day| {
-        format!("{} {}", tr("Since", "Depuis le"), date(day))
-    });
+fn show_totals(ui: &mut Ui, inner: Rect, summary: &Summary, colors: &Palette) {
+    let totals = summary.totals;
     let figures = [
-        (Measure::Downloaded, summary.downloaded, since, ""),
+        (
+            Measure::Downloaded,
+            totals.received,
+            format!(
+                "{} {}",
+                volume(summary.received_by_others),
+                tr("without a known app", "sans app connue")
+            ),
+            tr(
+                "Everything this Mac received, local network included. macOS does not tell which app it was for: iProcess counts that while it is open.",
+                "Tout ce que ce Mac a reçu, réseau local compris. macOS ne dit pas pour quelle app : iProcess le compte quand il est ouvert.",
+            ),
+        ),
         (
             Measure::Written,
-            summary.written,
-            others,
+            totals.written,
+            format!(
+                "{} {}",
+                volume(summary.written_by_apps),
+                tr("by the apps below", "par les apps ci-dessous")
+            ),
             tr(
                 "Writing slowly wears an SSD. Reading does not, so it is not counted.",
                 "Écrire use lentement un SSD. Lire ne l’use pas, donc ce n’est pas compté.",
@@ -278,9 +242,6 @@ fn show_totals(
     ];
     let wide = inner.expand2(vec2(MARGIN, 0.0));
     for (index, (measure, value, note, about)) in figures.into_iter().enumerate() {
-        if !measures.contains(&measure) {
-            continue;
-        }
         let cell = cell(wide, index)
             .with_min_y(inner.top())
             .with_max_y(inner.bottom());
@@ -294,48 +255,71 @@ fn show_totals(
         p.circle_filled(dot, 4.0, measure.color(colors));
         line(17.0, &volume(value), semibold(28.0), colors.ink);
         line(56.0, &note, regular(12.0), colors.ink_2);
-        if !about.is_empty() {
-            let id = ui.scope_id().with(("total", index));
-            ui.interact(cell, id, Sense::hover()).on_hover_text(about);
-        }
+        let id = ui.scope_id().with(("total", index));
+        ui.interact(cell, id, Sense::hover()).on_hover_text(about);
     }
-    let note = if measures.len() == Measure::ALL.len() {
-        tr(
-            "Counted while iProcess is open",
-            "Compté quand iProcess est ouvert",
-        )
-    } else {
-        tr(
-            "Open apps, since each was launched",
-            "Apps ouvertes, depuis le lancement de chacune",
-        )
-    };
+    let mut note = format!("{} {}", tr("Since", "Depuis le"), date(summary.since));
+    let days = (now() - summary.since) as f32 / 86_400.0;
+    if days >= 1.0 {
+        let daily = |total: u64| volume((total as f32 / days) as u64);
+        note += &format!(
+            "  ·  {} {} {}, {} {}",
+            tr("per day:", "par jour :"),
+            daily(totals.received),
+            tr("received", "reçus"),
+            daily(totals.written),
+            tr("written", "écrits")
+        );
+    }
     let at = inner.left_top() + vec2(0.0, 40.0);
     let p = ui.painter();
     p.text(at, Align2::LEFT_TOP, note, regular(12.0), colors.ink_2);
 }
 
-/// How much the Mac writes per day, since it started.
-fn show_pace(ui: &Ui, inner: Rect, written: u64, uptime: Option<Duration>, colors: &Palette) {
-    let Some(days) = uptime.map(|t| t.as_secs_f32() / 86_400.0) else {
-        return;
-    };
-    let mut text = String::new();
-    if days >= 1.0 {
-        text = format!(
-            "{} {} {}",
-            tr("On average", "En moyenne"),
-            volume((written as f32 / days) as u64),
-            tr("written per day", "écrits par jour")
-        );
-    }
-    ui.painter().text(
-        pos2(inner.left(), inner.bottom() - 8.0),
-        Align2::LEFT_CENTER,
-        text,
-        regular(12.0),
-        colors.ink_2,
-    );
+/// Where the writes come from. macOS keeps the share of each of its own
+/// processes to itself, but tells what most of it is.
+fn show_sources(ui: &mut Ui, rect: Rect, summary: &Summary, colors: &Palette) {
+    let totals = summary.totals;
+    let named = summary.written_by_apps + totals.swap + totals.upkeep;
+    let parts = [
+        (
+            tr("Swap", "Swap"),
+            totals.swap,
+            colors.orange,
+            tr(
+                "Memory that did not fit in RAM, written to the SSD. It is most of kernel_task in Activity Monitor. Closing large apps reduces it.",
+                "Mémoire qui déborde de la RAM et s’écrit sur le SSD. C’est l’essentiel de kernel_task dans le Moniteur d’activité. Fermer de grosses apps la réduit.",
+            ),
+        ),
+        (
+            tr("File system", "Gestion des fichiers"),
+            totals.upkeep,
+            colors.aqua,
+            tr(
+                "Names, places and dates of files, which the drive updates at each change.",
+                "Noms, emplacements et dates des fichiers, que le disque met à jour à chaque changement.",
+            ),
+        ),
+        (
+            tr("Apps below", "Apps ci-dessous"),
+            summary.written_by_apps,
+            colors.blue,
+            tr(
+                "What the list below adds up to.",
+                "Le total de la liste ci-dessous.",
+            ),
+        ),
+        (
+            tr("Closed apps and macOS", "Apps fermées et macOS"),
+            totals.written.saturating_sub(named),
+            colors.cache,
+            tr(
+                "Files written by apps closed before iProcess saw them, and by macOS processes such as launchd or mds_stores. Apple keeps their share to itself.",
+                "Fichiers écrits par des apps fermées avant qu’iProcess les voie, et par des processus de macOS comme launchd ou mds_stores. Apple garde leur part pour lui.",
+            ),
+        ),
+    ];
+    breakdown(ui, rect, &parts, volume, colors);
 }
 
 fn cell(rect: Rect, index: usize) -> Rect {
@@ -348,7 +332,6 @@ fn show_row(
     ui: &mut Ui,
     name: &str,
     usage: &Usage,
-    measures: &[Measure],
     largest: [u64; 2],
     icons: &mut Icons,
     colors: &Palette,
@@ -368,10 +351,9 @@ fn show_row(
     icons.show(ui, icon, &usage.path);
     let left = icon.right() + 10.0;
     let p = ui.painter();
-    let room = cell(rect, measures[0] as usize).left() - left - 16.0;
+    let room = cell(rect, 0).left() - left - 16.0;
     text_in(p, pos2(left, y), room, name, regular(13.0), colors.ink);
-    for measure in measures.iter().copied() {
-        let index = measure as usize;
+    for (index, measure) in Measure::ALL.into_iter().enumerate() {
         let cell = cell(rect, index);
         let track = Rect::from_min_max(
             pos2(cell.left(), y - 2.5),

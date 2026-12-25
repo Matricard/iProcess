@@ -66,23 +66,36 @@ pub fn capacity(value: u64) -> String {
     decimal(format!("{gigabytes:.0} {unit}"))
 }
 
-/// A number of days since 1970 as "24 déc." or "Dec 24".
-pub fn date(day: i64) -> String {
-    let seconds = day * 86_400;
-    let mut time: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { libc::gmtime_r(&seconds, &mut time) };
+/// Seconds since 1970.
+pub fn now() -> i64 {
+    unsafe { libc::time(std::ptr::null_mut()) }
+}
+
+/// Seconds since 1970 as "24 déc." or "Dec 24", with the year when it is past.
+pub fn date(seconds: i64) -> String {
+    let local = |seconds: i64| unsafe {
+        let mut time: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&seconds, &mut time);
+        time
+    };
+    let time = local(seconds);
+    let year = if time.tm_year == local(now()).tm_year {
+        String::new()
+    } else {
+        format!(" {}", time.tm_year + 1900)
+    };
     let month = time.tm_mon as usize % 12;
     if french() {
         let months = [
             "janv.", "févr.", "mars", "avr.", "mai", "juin", "juill.", "août", "sept.", "oct.",
             "nov.", "déc.",
         ];
-        format!("{} {}", time.tm_mday, months[month])
+        format!("{} {}{year}", time.tm_mday, months[month])
     } else {
         let months = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
-        format!("{} {}", months[month], time.tm_mday)
+        format!("{} {}{year}", months[month], time.tm_mday)
     }
 }
 

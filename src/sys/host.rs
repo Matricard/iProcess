@@ -3,7 +3,6 @@
 use super::ffi::*;
 use std::ffi::CStr;
 use std::mem::{size_of, zeroed};
-use std::os::raw::c_void;
 
 pub fn sysctl<T: Copy>(name: &CStr) -> Option<T> {
     unsafe {
@@ -230,55 +229,44 @@ fn load(now: &[u32; 4], before: &[u32; 4]) -> f32 {
 }
 
 /// Total bytes (received, sent) on physical interfaces since boot.
+///
+/// The usual list of interfaces (`NET_RT_IFLIST2`) cuts these counters to 32
+/// bits, so they start again every 4 GB. This table has them whole.
 pub fn read_network() -> (u64, u64) {
-    let mut mib = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, 0];
-    let mut size = 0usize;
-    let mut buffer: Vec<u8>;
-    unsafe {
-        let null = std::ptr::null_mut::<c_void>();
-        if libc::sysctl(mib.as_mut_ptr(), 6, null, &mut size, null, 0) != 0 {
-            return (0, 0);
-        }
-        size += 4096;
-        buffer = vec![0; size];
-        if libc::sysctl(
-            mib.as_mut_ptr(),
-            6,
-            buffer.as_mut_ptr().cast(),
-            &mut size,
-            null,
-            0,
-        ) != 0
+    let count = net_table::<u32>(&[IFMIB_SYSTEM, IFMIB_IFCOUNT]).unwrap_or(0);
+    let mut total = (0, 0);
+    for index in 1..=count as i32 {
+        let row = [IFMIB_IFDATA, index, IFDATA_GENERAL];
+        let Some(interface) = net_table::<IfMibData>(&row) else {
+            continue;
+        };
+        // Ethernet and Wi-Fi are `en*`. VPN tunnels would count the same bytes twice.
+        if interface
+            .name
+            .starts_with(&[b'e' as libc::c_char, b'n' as libc::c_char])
         {
-            return (0, 0);
+            total.0 += interface.data.ifi_ibytes;
+            total.1 += interface.data.ifi_obytes;
         }
-    }
-    let (mut total, mut offset) = ((0, 0), 0);
-    while offset + 4 <= size {
-        let length = u16::from_ne_bytes([buffer[offset], buffer[offset + 1]]) as usize;
-        if length == 0 {
-            break;
-        }
-        let is_interface = i32::from(buffer[offset + 3]) == libc::RTM_IFINFO2;
-        if is_interface && offset + size_of::<libc::if_msghdr2>() <= size {
-            let header: libc::if_msghdr2 =
-                unsafe { std::ptr::read_unaligned(buffer.as_ptr().add(offset).cast()) };
-            if is_physical(header.ifm_index.into()) {
-                total.0 += header.ifm_data.ifi_ibytes;
-                total.1 += header.ifm_data.ifi_obytes;
-            }
-        }
-        offset += length;
     }
     total
 }
 
-/// Ethernet and Wi-Fi are `en*`. VPN tunnels would count the same bytes twice.
-fn is_physical(index: u32) -> bool {
-    let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
+fn net_table<T: Copy>(path: &[i32]) -> Option<T> {
+    let mut mib = vec![libc::CTL_NET, libc::PF_LINK, NETLINK_GENERIC];
+    mib.extend(path);
     unsafe {
-        !libc::if_indextoname(index, name.as_mut_ptr()).is_null()
-            && CStr::from_ptr(name.as_ptr()).to_bytes().starts_with(b"en")
+        let mut value: T = zeroed();
+        let mut size = size_of::<T>();
+        let result = libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            (&raw mut value).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        );
+        (result == 0 && size == size_of::<T>()).then_some(value)
     }
 }
 

@@ -1,12 +1,11 @@
 //! Where the unified memory is.
 
+use super::paint::breakdown;
 use super::theme::{Palette, palette, regular, semibold};
 use crate::model::Model;
 use crate::sys::host::Pressure;
 use crate::text::{bytes, tr};
-use eframe::egui::{
-    Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
-};
+use eframe::egui::{Align2, Rect, Sense, Ui, vec2};
 
 const HEIGHT: f32 = 128.0;
 
@@ -82,7 +81,16 @@ fn show_memory(ui: &mut Ui, rect: Rect, model: &Model, colors: &Palette) {
     )
     .on_hover_text(hint);
 
-    let parts: [(&str, u64, Color32, &str); 5] = [
+    let compressed = format!(
+        "{}\n{} {}.",
+        tr(
+            "Idle memory that macOS squeezed instead of writing it to disk.",
+            "Mémoire inactive que macOS a tassée au lieu de l’écrire sur le disque.",
+        ),
+        tr("Holds, once unpacked:", "Contient, une fois déplié :"),
+        bytes(m.compressed_original as f32)
+    );
+    let parts = [
         (
             tr("Apps", "Apps"),
             m.apps,
@@ -105,10 +113,7 @@ fn show_memory(ui: &mut Ui, rect: Rect, model: &Model, colors: &Palette) {
             tr("Compressed", "Compressé"),
             m.compressed,
             colors.aqua,
-            tr(
-                "Idle memory that macOS squeezed instead of writing it to disk.",
-                "Mémoire inactive que macOS a tassée au lieu de l’écrire sur le disque.",
-            ),
+            compressed.as_str(),
         ),
         (
             tr("Cache", "Cache"),
@@ -127,68 +132,8 @@ fn show_memory(ui: &mut Ui, rect: Rect, model: &Model, colors: &Palette) {
         ),
     ];
 
-    let bar = Rect::from_min_size(rect.left_top() + vec2(0.0, 46.0), vec2(rect.width(), 18.0));
-    let gap = 2.0;
-    let space = bar.width() - gap * (parts.len() - 1) as f32;
-    let mut x = bar.left();
-    for (index, (name, value, color, about)) in parts.iter().enumerate() {
-        let width = space * *value as f32 / m.total.max(1) as f32;
-        let segment = Rect::from_min_size(pos2(x, bar.top()), vec2(width, bar.height()));
-        let mut corners = CornerRadius::ZERO;
-        if index == 0 {
-            (corners.nw, corners.sw) = (4, 4);
-        }
-        if index == parts.len() - 1 {
-            (corners.ne, corners.se) = (4, 4);
-        }
-        ui.painter().rect_filled(segment, corners, *color);
-        let mut tip = format!("{name} : {}\n{about}", bytes(*value as f32));
-        if index == 2 {
-            let original = bytes(m.compressed_original as f32);
-            tip += &format!(
-                "\n{} {original}.",
-                tr("Holds, once unpacked:", "Contient, une fois déplié :")
-            );
-        }
-        ui.interact(
-            segment,
-            ui.scope_id().with(("segment", index)),
-            Sense::hover(),
-        )
-        .on_hover_text(&tip);
-
-        let column = rect.width() / parts.len() as f32;
-        let spot = pos2(rect.left() + column * index as f32, bar.bottom() + 12.0);
-        let p = ui.painter();
-        let swatch = Rect::from_min_size(spot + vec2(0.0, 3.0), vec2(9.0, 9.0));
-        p.rect_filled(swatch, 2.0, *color);
-        if index == 4 {
-            p.rect_stroke(
-                swatch,
-                2.0,
-                Stroke::new(1.0, colors.ink_3),
-                StrokeKind::Inside,
-            );
-        }
-        p.text(
-            spot + vec2(14.0, 0.0),
-            Align2::LEFT_TOP,
-            *name,
-            regular(12.0),
-            colors.ink_2,
-        );
-        p.text(
-            spot + vec2(14.0, 15.0),
-            Align2::LEFT_TOP,
-            bytes(*value as f32),
-            semibold(13.0),
-            colors.ink,
-        );
-        let area = Rect::from_min_size(spot, vec2(column - 4.0, 34.0));
-        ui.interact(area, ui.scope_id().with(("legend", index)), Sense::hover())
-            .on_hover_text(tip);
-        x += width + gap;
-    }
+    let area = rect.with_min_y(rect.top() + 46.0);
+    breakdown(ui, area, &parts, |value| bytes(value as f32), colors);
 
     let available = bytes((m.cache + m.free) as f32);
     let swap = bytes(m.swap_used as f32);

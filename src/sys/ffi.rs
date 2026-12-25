@@ -94,6 +94,24 @@ pub struct RegionWithPath {
 
 const _: () = assert!(size_of::<RegionWithPath>() == 1272);
 
+// From `<net/if_mib.h>`.
+pub const NETLINK_GENERIC: c_int = 0;
+pub const IFMIB_SYSTEM: c_int = 1;
+pub const IFMIB_IFCOUNT: c_int = 1;
+pub const IFMIB_IFDATA: c_int = 2;
+pub const IFDATA_GENERAL: c_int = 1;
+
+/// `struct ifmibdata` from `<net/if_mib.h>`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IfMibData {
+    pub name: [c_char; 16],
+    pub other: [u32; 9],
+    pub data: libc::if_data64,
+}
+
+const _: () = assert!(size_of::<IfMibData>() == 180);
+
 /// Leading part of `struct vm_statistics64`. The kernel copies only as many
 /// words as we ask for, so newer trailing fields can be left out.
 #[repr(C)]
