@@ -12,10 +12,11 @@ The interface is in English, or in French when macOS is.
 
 - **Counts whole apps.** A browser is one line, with all its helpers and tabs
   added up. Open the line to see each process.
-- **Shows real memory.** What each app holds in RAM right now, GPU memory
-  included. What macOS compressed or swapped to disk is shown beside it.
-- **Finds AI models.** A model loaded by llama.cpp or Ollama gets its own line,
-  with the memory its file takes on the GPU, which macOS counts under no name.
+- **Shows all the memory.** One number for what each app uses, with its GPU
+  memory and what macOS compressed or swapped to disk.
+- **Finds AI models.** A model loaded by llama.cpp, Ollama or an MLX server gets
+  its own line, with all the memory it takes on the GPU, even the part macOS
+  counts under no name.
 - **Splits unified memory honestly.** Apps, background, system with its kernel,
   shared, compressed and free always add up to the memory in your Mac. Free
   includes the file cache, since macOS gives it back on demand.
@@ -63,8 +64,8 @@ You need macOS 14 or later and [Rust](https://rustup.rs).
   their disk use is not available.
 - **Some memory has no owner.** macOS does not say which process uses part of the
   RAM, often because several share it. It is shown as a part of its own.
-- **What is compressed is read every 10 seconds**, so an app that wakes up can show
-  too little real memory until the next reading.
+- **What is compressed is read every 10 seconds**, so the split between apps
+  and shared memory can lag a little behind.
 - **Network use is for the whole Mac**, not per app. macOS has no public way to
   read it per process.
 - **iProcess's own memory goes up and down.** It rests at about 85 MB. On an M5 Max,

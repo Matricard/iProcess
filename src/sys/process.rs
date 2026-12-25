@@ -18,6 +18,10 @@ use std::time::{Duration, Instant};
 /// 0.1 s, so both happen rarely.
 const TOP_INTERVAL: Duration = Duration::from_secs(10);
 
+/// `top` counts graphics memory in use by the GPU as compressed. From this much
+/// on, count the compressed pages ourselves.
+const DOUBTFUL: u64 = 512 << 20;
+
 /// Identifies a process even if macOS reuses its PID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct ProcKey {
@@ -48,6 +52,13 @@ pub struct Process {
     pub disk: f32,
     /// Bytes written to disk since it started.
     pub written: u64,
+}
+
+impl Process {
+    /// All the memory it uses, compressed or not.
+    pub fn footprint(&self) -> u64 {
+        self.memory + self.packed
+    }
 }
 
 #[derive(Clone)]
@@ -199,6 +210,12 @@ impl ProcessReader {
                 let mut footprint = u.phys_footprint;
                 if pid == std::process::id() as i32 {
                     footprint = self.own.lock().unwrap().take().unwrap_or(footprint);
+                }
+                if refresh
+                    && let Some((_, packed)) = self.top.get_mut(&pid)
+                    && *packed >= DOUBTFUL
+                {
+                    *packed = models::pages(pid).packed;
                 }
                 let packed = self.top.get(&pid).map_or(0, |(_, packed)| *packed);
                 process.packed = packed.min(footprint);

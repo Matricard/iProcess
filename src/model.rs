@@ -125,7 +125,7 @@ fn group(processes: &[Process], running: &HashMap<i32, String>) -> Vec<Group> {
     members
         .into_iter()
         .map(|(pid, mut members)| {
-            members.sort_by_key(|p| std::cmp::Reverse(p.memory));
+            members.sort_by_key(|p| std::cmp::Reverse(p.footprint()));
             let main = by_pid[&pid];
             let bundle = apps::bundle_of(&main.path);
             let bundle_name = bundle
@@ -188,7 +188,6 @@ fn is_system_path(path: &str) -> bool {
 pub enum Column {
     Name,
     Memory,
-    Packed,
     Cpu,
     Gpu,
     Disk,
@@ -199,15 +198,16 @@ pub enum Column {
 pub fn compare(column: Column, reversed: bool, a: &Process, b: &Process) -> Ordering {
     let order = match column {
         Column::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-        Column::Memory => b.memory.cmp(&a.memory),
-        Column::Packed => b.packed.cmp(&a.packed),
+        Column::Memory => b.footprint().cmp(&a.footprint()),
         // Sort on what is displayed, so that rows do not jump over invisible digits.
         Column::Cpu => tenths(b.cpu).cmp(&tenths(a.cpu)),
         Column::Gpu => tenths(b.gpu).cmp(&tenths(a.gpu)),
         Column::Disk => b.disk.total_cmp(&a.disk),
     };
     let order = if reversed { order.reverse() } else { order };
-    order.then(b.memory.cmp(&a.memory)).then(a.key.cmp(&b.key))
+    order
+        .then(b.footprint().cmp(&a.footprint()))
+        .then(a.key.cmp(&b.key))
 }
 
 fn tenths(share: f32) -> i32 {

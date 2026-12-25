@@ -7,7 +7,9 @@ use std::os::raw::{c_char, c_int, c_void};
 
 pub const RUSAGE_INFO_V6: c_int = 6;
 pub const PROC_PIDT_SHORTBSDINFO: c_int = 13;
-/// Any region, with its page counts.
+/// Any region, with its page counts but no path.
+pub const PROC_PIDREGIONINFO: c_int = 7;
+/// Same, with the path of the file it maps.
 pub const PROC_PIDREGIONPATHINFO: c_int = 8;
 /// Next region that maps a file, without page counts.
 pub const PROC_PIDREGIONPATHINFO2: c_int = 22;
@@ -93,6 +95,9 @@ pub struct RegionWithPath {
 }
 
 const _: () = assert!(size_of::<RegionWithPath>() == 1272);
+
+/// Size of `struct proc_regioninfo`, which `RegionWithPath` starts with.
+pub const REGION_INFO_SIZE: usize = 96;
 
 // From `<net/if_mib.h>`.
 pub const NETLINK_GENERIC: c_int = 0;

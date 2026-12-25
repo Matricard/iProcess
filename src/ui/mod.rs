@@ -441,7 +441,7 @@ fn target(model: &Model, item: Item) -> Option<Target> {
     Some(Target {
         name: process.name.clone(),
         keys,
-        memory: process.memory,
+        memory: process.footprint(),
         is_app: group.kind == Kind::App && process.key == group.key,
         is_model: process.model.is_some(),
     })
