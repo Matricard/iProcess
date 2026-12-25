@@ -110,19 +110,6 @@ pub fn duration(time: std::time::Duration) -> String {
     }
 }
 
-pub fn ago(seconds: usize) -> String {
-    let time = match (seconds / 60, seconds % 60) {
-        (0, s) => format!("{s} s"),
-        (m, 0) => format!("{m} min"),
-        (m, s) => format!("{m} min {s:02} s"),
-    };
-    if french() {
-        format!("Il y a {time}")
-    } else {
-        format!("{time} ago")
-    }
-}
-
 pub fn rate(value: f32) -> String {
     format!("{}/s", bytes(value))
 }

@@ -22,9 +22,8 @@ The interface is in English, or in French when macOS is.
 - **Follows swap.** How much memory overflowed to the SSD, on the same scale as
   the RAM, and whether it is being written right now.
 - **Shows CPU, GPU and disk use per app.**
-- **Tells who caused a spike.** The Performance page puts CPU, GPU, memory, disk
-  and network on one two-minute timeline. Click any moment to list the apps
-  behind it, even those that have ended since.
+- **Draws the last minutes.** CPU, GPU, disk and network share one timeline
+  on the Performance page. Point at any moment to read its values.
 - **Keeps a history.** What the Mac received and wrote to its SSD since it
   started, and over all its startups, with the part due to swap. The share of each app is counted while
   iProcess is open. Nothing leaves your Mac.

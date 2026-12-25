@@ -1,37 +1,18 @@
-//! Performance page: every measure on one timeline, next to the apps behind
-//! any chosen moment.
+//! Performance page: where the memory is, then every measure on one timeline.
 
-use super::icons::Icons;
-use super::list::can_close;
-use super::paint::{Curve, area, cross, segments, text_in};
+use super::header;
+use super::paint::{Curve, area};
 use super::theme::{Palette, palette, regular, semibold};
-use crate::model::{Culprit, HISTORY, Item, Model, Resource, Series};
-use crate::sys::host::Pressure;
-use crate::sys::kill::Method;
+use crate::model::{HISTORY, Model, Series};
 use crate::sys::machine::Machine;
-use crate::text::{ago, bytes, capacity, duration, percent, rate, tr};
-use eframe::egui::{
-    Align2, Color32, CursorIcon, Key, Mesh, Modifiers, Painter, Pos2, Rect, Role, Sense, Shape,
-    Stroke, Ui, WidgetInfo, pos2, vec2,
-};
+use crate::text::{bytes, capacity, duration, percent, rate, tr};
+use eframe::egui::{Align2, Color32, Painter, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 
-const SIDE: f32 = 292.0;
 const MARGIN: f32 = 20.0;
 /// Names and current values, to the left of the curves.
 const LABELS: f32 = 132.0;
 const TIMES: f32 = 46.0;
 const GAP: f32 = 16.0;
-const ROW: f32 = 58.0;
-
-#[derive(Default)]
-pub struct Timeline {
-    /// Whose culprits are listed.
-    resource: Resource,
-    /// The moment the user clicked. None follows the present.
-    pinned: Option<u64>,
-    /// The moment listed in the last frame.
-    listed: Option<u64>,
-}
 
 /// One horizontal band of the timeline.
 struct Lane<'a> {
@@ -39,229 +20,43 @@ struct Lane<'a> {
     value: String,
     detail: String,
     about: String,
-    /// None for memory, which is drawn in layers.
-    curve: Option<Curve<'a>>,
-    resource: Option<Resource>,
+    curve: Curve<'a>,
     rect: Rect,
 }
 
-impl Timeline {
-    /// Returns what the user asked to close.
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        model: &Model,
-        machine: &Machine,
-        icons: &mut Icons,
-    ) -> Option<(Item, Method)> {
-        let last = model.moments.len().checked_sub(1)?;
-        let colors = palette(ui);
-        let all = ui.max_rect();
-        let (main, side) = all.split_left_right_at_x(all.right() - SIDE);
-        ui.painter()
-            .vline(side.left(), side.y_range(), Stroke::new(1.0, colors.line));
+pub fn show(ui: &mut Ui, model: &Model, machine: &Machine) {
+    let Some(last) = model.cpu.len().checked_sub(1) else {
+        return;
+    };
+    let colors = palette(ui);
+    let all = ui.max_rect();
+    let head = all.shrink(MARGIN);
+    let head = head.with_max_y(head.top() + header::HEIGHT);
+    header::show(ui, head, model, &colors);
+    let below = head.bottom() + 16.0;
+    let line = Stroke::new(1.0, colors.line);
+    ui.painter().hline(all.x_range(), below, line);
 
-        // A pinned moment slides left, then leaves with the oldest samples.
-        let find = |id: u64| model.moments.iter().position(|m| m.id == id);
-        let mut pinned = self.pinned.and_then(find);
-        if ui.is_enabled() {
-            let step = |key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
-            let (back, forth) = (step(Key::ArrowLeft), step(Key::ArrowRight));
-            if back {
-                pinned = Some(pinned.unwrap_or(last).saturating_sub(1));
-            } else if forth {
-                pinned = pinned.map(|i| i + 1).filter(|i| *i < last);
-            }
-            if step(Key::Escape) {
-                pinned = None;
-            }
-        }
+    let plot = Rect::from_min_max(
+        pos2(all.left() + MARGIN + LABELS, below + TIMES),
+        all.right_bottom() - vec2(MARGIN, MARGIN),
+    );
+    let lanes = lanes(plot, model, machine, &colors);
+    let step = plot.width() / (HISTORY - 1) as f32;
+    let pointer = ui
+        .interact(plot, ui.scope_id().with("timeline"), Sense::hover())
+        .hover_pos();
+    // How many samples before the last one the pointer is.
+    let back = pointer
+        .map(|p| ((plot.right() - p.x) / step).round().max(0.0) as usize)
+        .filter(|back| *back <= last);
 
-        let plot = Rect::from_min_max(
-            pos2(main.left() + MARGIN + LABELS, main.top() + TIMES),
-            pos2(main.right() - MARGIN, main.bottom() - MARGIN),
-        );
-        let lanes = lanes(plot, model, machine, &colors);
-        let response = ui
-            .interact(
-                plot,
-                ui.scope_id().with("timeline"),
-                Sense::click_and_drag(),
-            )
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let step = plot.width() / (HISTORY - 1) as f32;
-        let under = |x: f32| {
-            let back = ((plot.right() - x) / step).round().max(0.0) as usize;
-            last.checked_sub(back)
-        };
-        // Reacts as soon as the button goes down, then follows the pointer.
-        if response.is_pointer_button_down_on()
-            && let Some(pointer) = response.interact_pointer_pos()
-            && let Some(index) = under(pointer.x)
-        {
-            pinned = Some(index);
-            let lane = lanes.iter().find(|l| l.rect.y_range().contains(pointer.y));
-            if ui.input(|i| i.pointer.any_pressed())
-                && let Some(resource) = lane.and_then(|l| l.resource)
-            {
-                self.resource = resource;
-            }
-        }
-        let hovered = response.hover_pos().and_then(|p| under(p.x));
-
-        show_times(
-            ui.painter(),
-            plot,
-            model.interval,
-            pinned.map(|i| last - i),
-            &colors,
-        );
-        for lane in &lanes {
-            show_lane(ui, lane, model, main.left() + MARGIN, &colors);
-        }
-        if let Some(index) = hovered.filter(|i| Some(*i) != pinned) {
-            show_cursor(
-                ui.painter(),
-                plot,
-                &lanes,
-                model,
-                index,
-                colors.ink_3,
-                &colors,
-            );
-        }
-        if let Some(index) = pinned {
-            // While the pointer reads another moment, only that one has labels.
-            let reading = hovered.is_some_and(|i| i != index);
-            let ink = colors.amber;
-            if reading {
-                let x = plot.right() - (last - index) as f32 * step;
-                let line = Stroke::new(1.25, ink);
-                ui.painter().vline(x, plot.y_range(), line);
-            } else {
-                show_cursor(ui.painter(), plot, &lanes, model, index, ink, &colors);
-            }
-        }
-        self.pinned = pinned.map(|i| model.moments[i].id);
-        self.show_side(ui, side, model, pinned, icons, &colors)
+    show_times(ui.painter(), plot, model.interval, back, &colors);
+    for lane in &lanes {
+        show_lane(ui, lane, all.left() + MARGIN, &colors);
     }
-
-    fn show_side(
-        &mut self,
-        ui: &mut Ui,
-        side: Rect,
-        model: &Model,
-        pinned: Option<usize>,
-        icons: &mut Icons,
-        colors: &Palette,
-    ) -> Option<(Item, Method)> {
-        let inner = side.shrink2(vec2(18.0, MARGIN));
-        let last = model.moments.len() - 1;
-        // Rows must not change under a pointer that is about to click.
-        let hold = ui.rect_contains_pointer(side.with_min_y(inner.top() + 100.0));
-        let held = self
-            .listed
-            .filter(|_| hold)
-            .and_then(|id| model.moments.iter().position(|m| m.id == id));
-        let index = pinned.or(held).unwrap_or(last);
-        let moment = &model.moments[index];
-        self.listed = Some(moment.id);
-
-        let when = match pinned {
-            Some(index) => ago((last - index) * model.interval),
-            None => tr("Right now", "En ce moment").to_owned(),
-        };
-        let p = ui.painter();
-        p.text(
-            inner.left_top(),
-            Align2::LEFT_TOP,
-            when,
-            regular(12.0),
-            colors.ink_2,
-        );
-        let (name, value) = headline(self.resource, model, pinned.unwrap_or(last));
-        p.text(
-            inner.left_top() + vec2(0.0, 18.0),
-            Align2::LEFT_TOP,
-            format!("{name} {} {value}", tr("at", "à")),
-            semibold(22.0),
-            colors.ink,
-        );
-
-        let tabs = Rect::from_min_size(
-            inner.left_top() + vec2(0.0, 58.0),
-            vec2(inner.width(), 30.0),
-        );
-        self.show_tabs(ui, tabs, colors);
-
-        let culprits = &moment.top[self.resource as usize];
-        let mut request = None;
-        let mut y = tabs.bottom() + 8.0;
-        let largest = culprits.first().map_or(1.0, |c| c.value);
-        for culprit in culprits {
-            let row = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), ROW));
-            if show_culprit(
-                ui,
-                row,
-                culprit,
-                self.resource,
-                largest,
-                model,
-                icons,
-                colors,
-            ) {
-                request = Some((Item::Group(culprit.key), Method::Quit));
-            }
-            y += ROW;
-        }
-        let note = if culprits.is_empty() {
-            tr("Nothing was using it.", "Rien ne s’en servait.")
-        } else if self.resource == Resource::Disk {
-            tr(
-                "macOS does not tell what its own processes read and write.",
-                "macOS ne dit pas ce que ses propres processus lisent et écrivent.",
-            )
-        } else {
-            ""
-        };
-        let p = ui.painter();
-        let galley = p.layout(note.to_owned(), regular(12.0), colors.ink_3, inner.width());
-        p.galley(pos2(inner.left(), y + 12.0), galley, colors.ink_3);
-
-        if pinned.is_some() {
-            let rect = inner.with_min_y(inner.bottom() - 34.0);
-            let label = tr("Back to live", "Revenir au direct");
-            let button = ui
-                .interact(rect, ui.scope_id().with("live"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            button.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
-            let fill = if button.hovered() {
-                colors.line
-            } else {
-                colors.raised
-            };
-            let p = ui.painter();
-            p.rect_filled(rect, 9.0, fill);
-            p.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                label,
-                semibold(13.0),
-                colors.ink,
-            );
-            if button.clicked() {
-                self.pinned = None;
-            }
-        }
-        request
-    }
-
-    fn show_tabs(&mut self, ui: &mut Ui, rect: Rect, colors: &Palette) {
-        let names = Resource::ALL.map(name);
-        let active = Some(self.resource as usize);
-        if let Some(index) = segments(ui, rect, "tab", &names, active, colors) {
-            self.resource = Resource::ALL[index];
-        }
+    if let Some(back) = back {
+        show_cursor(ui.painter(), plot, &lanes, model, last - back, &colors);
     }
 }
 
@@ -271,49 +66,14 @@ fn peak(series: &Series) -> f32 {
     series.iter().copied().fold(1024.0 * 1024.0, f32::max)
 }
 
-fn name(resource: Resource) -> &'static str {
-    match resource {
-        Resource::Cpu => "CPU",
-        Resource::Gpu => "GPU",
-        Resource::Memory => tr("Memory", "Mémoire"),
-        Resource::Disk => tr("Disk", "Disque"),
-    }
-}
-
-fn amount(resource: Resource, value: f32) -> String {
-    match resource {
-        Resource::Cpu | Resource::Gpu => percent(value),
-        Resource::Memory => bytes(value),
-        Resource::Disk => rate(value),
-    }
-}
-
-fn headline(resource: Resource, model: &Model, index: usize) -> (&'static str, String) {
-    let value = match resource {
-        Resource::Cpu => model.cpu[index],
-        Resource::Gpu => model.gpu[index],
-        Resource::Memory => model.moments[index].memory.iter().sum(),
-        Resource::Disk => model.disk[index],
-    };
-    (name(resource), amount(resource, value))
-}
-
 fn lanes<'a>(plot: Rect, model: &'a Model, machine: &Machine, colors: &Palette) -> Vec<Lane<'a>> {
     let s = &model.sample;
-    let m = &s.memory;
-    let curve = |series: &'a Series, max: f32, format: fn(f32) -> String| {
-        Some(Curve {
-            series,
-            span: HISTORY,
-            max,
-            color: colors.phosphor,
-            format,
-        })
-    };
-    let state = match m.pressure {
-        Pressure::Normal => tr("fine", "à l’aise"),
-        Pressure::Warning => tr("tight", "serrée"),
-        Pressure::Critical => tr("full", "saturée"),
+    let curve = |series: &'a Series, max: f32, format: fn(f32) -> String| Curve {
+        series,
+        span: HISTORY,
+        max,
+        color: colors.phosphor,
+        format,
     };
     let mut about_cpu = vec![machine.chip.clone()];
     about_cpu.extend(machine.cores.iter().map(|kind| {
@@ -354,7 +114,6 @@ fn lanes<'a>(plot: Rect, model: &'a Model, machine: &Machine, colors: &Palette) 
             detail: format!("{} {}", s.cores.len(), tr("cores", "cœurs")),
             about: about_cpu.join("\n"),
             curve: curve(&model.cpu, 1.0, percent),
-            resource: Some(Resource::Cpu),
             rect: plot,
         },
         Lane {
@@ -367,27 +126,6 @@ fn lanes<'a>(plot: Rect, model: &'a Model, machine: &Machine, colors: &Palette) 
             ),
             about: about_gpu,
             curve: curve(&model.gpu, 1.0, percent),
-            resource: Some(Resource::Gpu),
-            rect: plot,
-        },
-        Lane {
-            name: tr("Memory", "Mémoire"),
-            value: bytes(m.used() as f32),
-            detail: format!(
-                "{} {} {}  ·  {state}",
-                tr("of", "sur"),
-                m.total >> 30,
-                tr("GB", "Go")
-            ),
-            about: format!(
-                "{} {}\n{} {}",
-                bytes((m.cache + m.free) as f32),
-                tr("available", "disponibles"),
-                bytes(m.swap_used as f32),
-                tr("swapped to disk", "de swap sur le disque")
-            ),
-            curve: None,
-            resource: Some(Resource::Memory),
             rect: plot,
         },
         Lane {
@@ -406,7 +144,6 @@ fn lanes<'a>(plot: Rect, model: &'a Model, machine: &Machine, colors: &Palette) 
                 )
             ),
             curve: curve(&model.disk, peak(&model.disk), rate),
-            resource: Some(Resource::Disk),
             rect: plot,
         },
         Lane {
@@ -420,30 +157,26 @@ fn lanes<'a>(plot: Rect, model: &'a Model, machine: &Machine, colors: &Palette) 
                 s.network.1,
             ),
             curve: curve(&model.network, peak(&model.network), rate),
-            resource: None,
             rect: plot,
         },
     ];
-    // Memory gets more room: it has layers and a legend.
-    let weight = |lane: &Lane| if lane.curve.is_none() { 1.6 } else { 1.0 };
-    let unit = (plot.height() + GAP) / lanes.iter().map(weight).sum::<f32>();
+    let unit = (plot.height() + GAP) / lanes.len() as f32;
     let mut top = plot.top();
     for lane in &mut lanes {
-        let height = unit * weight(lane);
-        lane.rect = Rect::from_min_size(pos2(plot.left(), top), vec2(plot.width(), height - GAP));
-        top += height;
+        lane.rect = Rect::from_min_size(pos2(plot.left(), top), vec2(plot.width(), unit - GAP));
+        top += unit;
     }
     lanes
 }
 
-/// Vertical grid with its times, and the chosen moment on top.
-fn show_times(p: &Painter, plot: Rect, interval: usize, pinned: Option<usize>, colors: &Palette) {
+/// Vertical grid with its times, and the one under the pointer on top.
+fn show_times(p: &Painter, plot: Rect, interval: usize, back: Option<usize>, colors: &Palette) {
     let seconds = HISTORY * interval;
     // The curves span one interval less than the period they cover.
     let step = plot.width() / (HISTORY - 1) as f32;
     let x_of = |back: f32| (plot.right() - back * step).max(plot.left());
     let y = plot.top() - 23.0;
-    let chosen = pinned.map(|back| x_of(back as f32));
+    let chosen = back.map(|back| x_of(back as f32));
     for time in (0..=seconds).step_by(seconds / 12) {
         let x = x_of(time as f32 / interval as f32);
         let line = Stroke::new(1.0, colors.line.gamma_multiply(0.8));
@@ -460,7 +193,7 @@ fn show_times(p: &Painter, plot: Rect, interval: usize, pinned: Option<usize>, c
         };
         p.text(pos2(x, y), align, text, regular(11.5), colors.ink_3);
     }
-    if let (Some(x), Some(back)) = (chosen, pinned) {
+    if let (Some(x), Some(back)) = (chosen, back) {
         let half = 36.0;
         let x = x.clamp(plot.left() + half, plot.right() - half);
         let pill = Rect::from_center_size(pos2(x, y), vec2(2.0 * half, 23.0));
@@ -492,7 +225,7 @@ fn glow(p: &Painter, points: &[Pos2], color: Color32) {
     }
 }
 
-fn show_lane(ui: &mut Ui, lane: &Lane, model: &Model, left: f32, colors: &Palette) {
+fn show_lane(ui: &mut Ui, lane: &Lane, left: f32, colors: &Palette) {
     let p = ui.painter();
     let rect = lane.rect;
     let at = |y: f32| pos2(left, rect.top() + y);
@@ -505,98 +238,19 @@ fn show_lane(ui: &mut Ui, lane: &Lane, model: &Model, left: f32, colors: &Palett
     let floor = Stroke::new(1.0, colors.line);
     p.hline(left..=rect.right(), rect.bottom(), floor);
 
-    if let Some(curve) = &lane.curve {
-        glow(p, &curve.points(rect), curve.color);
-        area(p, rect, curve);
-        if curve.max != 1.0 {
-            // These two scales adapt: say what the top stands for.
-            let top = format!("max {}", (curve.format)(curve.max));
-            let corner = rect.left_top() + vec2(5.0, 0.0);
-            p.text(corner, Align2::LEFT_TOP, top, regular(11.0), colors.ink_3);
-        }
-    } else {
-        show_layers(p, rect, model, colors);
-        let latest = model.moments.back();
-        let layers = layers(colors).into_iter().enumerate();
-        let layers = layers.map(|(i, (name, color))| {
-            let now = latest.map_or(0.0, |m| m.memory[i]);
-            (name, color, now)
-        });
-        let swap = ("Swap", colors.amber, latest.map_or(0.0, |m| m.swap));
-        for (index, (name, color, now)) in layers.chain([swap]).enumerate() {
-            let y = rect.top() + 72.0 + index as f32 * 17.0;
-            if y + 12.0 > rect.bottom() {
-                break;
-            }
-            let swatch = Rect::from_min_size(pos2(left, y + 2.0), vec2(9.0, 9.0));
-            p.rect_filled(swatch, 2.0, color);
-            let small = regular(11.5);
-            let text = pos2(left + 14.0, y);
-            p.text(text, Align2::LEFT_TOP, name, small.clone(), colors.ink_2);
-            p.text(
-                pos2(left + LABELS - 10.0, y),
-                Align2::RIGHT_TOP,
-                bytes(now),
-                small,
-                colors.ink,
-            );
-        }
+    let curve = &lane.curve;
+    glow(p, &curve.points(rect), curve.color);
+    area(p, rect, curve);
+    if curve.max != 1.0 {
+        // These two scales adapt: say what the top stands for.
+        let top = format!("max {}", (curve.format)(curve.max));
+        let corner = rect.left_top() + vec2(5.0, 0.0);
+        p.text(corner, Align2::LEFT_TOP, top, regular(11.0), colors.ink_3);
     }
     let label = Rect::from_min_max(at(0.0), pos2(rect.left() - 6.0, rect.top() + 62.0));
     let id = ui.scope_id().with(("about", lane.name));
     ui.interact(label, id, Sense::hover())
         .on_hover_text(&lane.about);
-}
-
-/// From the bottom up, in fading shades of the green of the other curves.
-fn layers(colors: &Palette) -> [(&'static str, Color32); 5] {
-    let shade = |strength| colors.surface.lerp_to_gamma(colors.phosphor, strength);
-    [
-        (tr("Apps", "Apps"), shade(0.68)),
-        (tr("Background", "Arrière-plan"), shade(0.61)),
-        (tr("System", "Système"), shade(0.38)),
-        (tr("Shared", "Partagé"), shade(0.54)),
-        (tr("Compressed", "Compressé"), shade(0.25)),
-    ]
-}
-
-fn show_layers(p: &Painter, rect: Rect, model: &Model, colors: &Palette) {
-    let total = model.sample.memory.total.max(1) as f32;
-    let count = model.moments.len();
-    let step = rect.width() / (HISTORY - 1) as f32;
-    let at = |index: usize, value: f32| {
-        let x = rect.right() - (count - 1 - index) as f32 * step;
-        pos2(x, rect.bottom() - value / total * rect.height())
-    };
-    let mut base = vec![0.0; count];
-    for (layer, (_, color)) in layers(colors).into_iter().enumerate() {
-        let mut mesh = Mesh::default();
-        let mut edge: Vec<Pos2> = Vec::with_capacity(count);
-        for (index, moment) in model.moments.iter().enumerate() {
-            mesh.colored_vertex(at(index, base[index]), color);
-            base[index] += moment.memory[layer];
-            edge.push(at(index, base[index]));
-            mesh.colored_vertex(edge[index], color);
-        }
-        for i in 0..count as u32 - 1 {
-            mesh.add_triangle(2 * i, 2 * i + 1, 2 * i + 2);
-            mesh.add_triangle(2 * i + 1, 2 * i + 2, 2 * i + 3);
-        }
-        p.add(Shape::mesh(mesh));
-        if layer < 4 {
-            // A gap in the color of the page keeps the layers apart.
-            p.line(edge, Stroke::new(2.0, colors.surface));
-        } else {
-            glow(p, &edge, colors.phosphor);
-            p.line(edge, Stroke::new(1.75, colors.phosphor));
-        }
-    }
-    // Not in RAM, so a line of its own instead of a layer.
-    if model.moments.iter().any(|m| m.swap > 0.0) {
-        let swap = model.moments.iter().enumerate();
-        let line = swap.map(|(i, m)| at(i, m.swap)).collect();
-        p.line(line, Stroke::new(1.75, colors.amber));
-    }
 }
 
 /// Vertical line across all lanes, with the value of each one.
@@ -606,25 +260,16 @@ fn show_cursor(
     lanes: &[Lane],
     model: &Model,
     index: usize,
-    ink: Color32,
     colors: &Palette,
 ) {
-    let back = model.moments.len() - 1 - index;
+    let ink = colors.amber;
+    let back = model.cpu.len() - 1 - index;
     let x = plot.right() - back as f32 * plot.width() / (HISTORY - 1) as f32;
     p.vline(x, plot.y_range(), Stroke::new(1.25, ink));
     for lane in lanes {
-        let (point, text) = match &lane.curve {
-            Some(curve) => (
-                curve.at(lane.rect, index),
-                (curve.format)(curve.series[index]),
-            ),
-            None => {
-                let used = model.moments[index].memory.iter().sum::<f32>();
-                let share = used / model.sample.memory.total.max(1) as f32;
-                let y = lane.rect.bottom() - share * lane.rect.height();
-                (pos2(x, y), bytes(used))
-            }
-        };
+        let curve = &lane.curve;
+        let point = curve.at(lane.rect, index);
+        let text = (curve.format)(curve.series[index]);
         p.circle(point, 4.5, ink, Stroke::new(2.0, colors.surface));
         let galley = p.layout_no_wrap(text, semibold(12.0), colors.ink);
         let size = galley.size() + vec2(14.0, 6.0);
@@ -642,79 +287,4 @@ fn show_cursor(
         p.rect_filled(tag, 6.0, colors.free);
         p.galley(tag.min + vec2(7.0, 3.0), galley, colors.ink);
     }
-}
-
-/// Returns whether the user asked to close it.
-#[allow(clippy::too_many_arguments)]
-fn show_culprit(
-    ui: &mut Ui,
-    rect: Rect,
-    culprit: &Culprit,
-    resource: Resource,
-    largest: f32,
-    model: &Model,
-    icons: &mut Icons,
-    colors: &Palette,
-) -> bool {
-    let alive = model.groups.iter().find(|g| g.key == culprit.key);
-    let icon = Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(28.0, 28.0));
-    icons.show(ui, icon, &culprit.path);
-
-    let left = icon.right() + 10.0;
-    let right = rect.right() - 26.0;
-    let y = rect.center().y - 7.0;
-    let p = ui.painter();
-    let value = p.text(
-        pos2(right, y),
-        Align2::RIGHT_CENTER,
-        amount(resource, culprit.value),
-        semibold(13.0),
-        colors.ink,
-    );
-    let state = match (alive, culprit.processes) {
-        (None, _) => tr("Ended", "Terminé").to_owned(),
-        (_, 1) => String::new(),
-        (_, n) => n.to_string(),
-    };
-    let room = value.left() - left - if state.is_empty() { 8.0 } else { 62.0 };
-    let ink = if alive.is_some() {
-        colors.ink
-    } else {
-        colors.ink_2
-    };
-    let width = text_in(p, pos2(left, y), room, &culprit.name, regular(13.0), ink);
-    let at = pos2(left + width + 6.0, y);
-    p.text(at, Align2::LEFT_CENTER, state, regular(12.0), colors.ink_3);
-
-    let track = Rect::from_min_max(pos2(left, y + 14.0), pos2(right, y + 18.0));
-    let share = (culprit.value / largest.max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
-    p.rect_filled(track, 2.0, colors.free);
-    let filled = track.with_max_x(track.left() + share * track.width());
-    p.rect_filled(filled, 2.0, colors.amber);
-    p.hline(
-        rect.x_range(),
-        rect.bottom(),
-        Stroke::new(1.0, colors.line.gamma_multiply(0.7)),
-    );
-
-    if !alive.is_some_and(|group| can_close(&group.total)) {
-        return false;
-    }
-    let center = pos2(rect.right() - 8.0, rect.center().y);
-    let hit = Rect::from_center_size(center, vec2(24.0, 24.0));
-    let id = ui.scope_id().with(("close", culprit.key));
-    let button = ui.interact(hit, id, Sense::click());
-    button.widget_info(|| {
-        let label = format!("{} {}", tr("Quit", "Quitter"), culprit.name);
-        WidgetInfo::labeled(Role::Button, true, label)
-    });
-    let p = ui.painter();
-    let ink = if button.hovered() {
-        p.rect_filled(hit, 6.0, colors.critical);
-        Color32::WHITE
-    } else {
-        colors.ink_2
-    };
-    cross(p, center, 4.0, ink);
-    button.on_hover_text(tr("Quit", "Quitter")).clicked()
 }

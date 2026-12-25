@@ -47,81 +47,6 @@ fn push<T>(series: &mut VecDeque<T>, value: T) {
     series.push_back(value);
 }
 
-/// What an app can use too much of.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Resource {
-    #[default]
-    Cpu,
-    Gpu,
-    Memory,
-    Disk,
-}
-
-impl Resource {
-    pub const ALL: [Self; 4] = [Self::Cpu, Self::Gpu, Self::Memory, Self::Disk];
-
-    fn of(self, process: &Process) -> f32 {
-        match self {
-            Self::Cpu => process.cpu,
-            Self::Gpu => process.gpu,
-            Self::Memory => process.memory as f32,
-            Self::Disk => process.disk,
-        }
-    }
-
-    /// Anything smaller would be displayed as nothing.
-    fn least(self) -> f32 {
-        match self {
-            Self::Cpu | Self::Gpu => 0.0005,
-            Self::Memory | Self::Disk => 1024.0,
-        }
-    }
-}
-
-/// An app among the largest users of a resource at some moment. It keeps its
-/// own name, since the app may be gone when the user looks.
-#[derive(Clone, Debug)]
-pub struct Culprit {
-    pub key: ProcKey,
-    pub name: String,
-    pub path: String,
-    pub processes: usize,
-    pub value: f32,
-}
-
-/// What the curves alone cannot tell about one sample.
-pub struct Moment {
-    /// Counts up, so a moment can be followed while it gets older.
-    pub id: u64,
-    /// Bytes in use, as split by `memory_parts`.
-    pub memory: [f32; 5],
-    /// Bytes waiting on the disk because they did not fit.
-    pub swap: f32,
-    /// Largest first, in the order of `Resource::ALL`.
-    pub top: [Vec<Culprit>; 4],
-}
-
-const CULPRITS: usize = 5;
-
-fn culprits(groups: &[Group], resource: Resource) -> Vec<Culprit> {
-    let mut users: Vec<(f32, &Group)> = groups
-        .iter()
-        .map(|g| (resource.of(&g.total), g))
-        .filter(|(value, _)| *value >= resource.least())
-        .collect();
-    users.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.key.cmp(&b.1.key)));
-    let largest = users.into_iter().take(CULPRITS);
-    largest
-        .map(|(value, group)| Culprit {
-            key: group.key,
-            name: group.name.clone(),
-            path: group.path.clone(),
-            processes: group.members.len(),
-            value,
-        })
-        .collect()
-}
-
 /// A line of the list. A group and its main process share a PID.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Item {
@@ -133,12 +58,8 @@ pub enum Item {
 pub struct Model {
     pub sample: Sample,
     pub groups: Vec<Group>,
-    /// Memory of the largest group, the scale of the bars in the list.
-    pub largest: u64,
     pub cpu: Series,
     pub gpu: Series,
-    /// One for each value of the curves.
-    pub moments: VecDeque<Moment>,
     pub disk: Series,
     pub network: Series,
     pub history: History,
@@ -151,13 +72,6 @@ pub struct Model {
 impl Model {
     pub fn update(&mut self, sample: Sample, running: &HashMap<i32, String>) {
         self.groups = group(&sample.processes, running);
-        let last_id = self.moments.back().map(|m| m.id);
-        self.largest = self
-            .groups
-            .iter()
-            .map(|g| g.total.memory)
-            .max()
-            .unwrap_or(0);
         if self.interval != self.wanted_interval {
             // Values of two different paces cannot share one time axis.
             self.interval = self.wanted_interval;
@@ -169,17 +83,9 @@ impl Model {
             ] {
                 series.clear();
             }
-            self.moments.clear();
         }
         push(&mut self.cpu, sample.cpu());
         push(&mut self.gpu, sample.gpu.unwrap_or(0.0));
-        let moment = Moment {
-            id: last_id.map_or(0, |id| id + 1),
-            memory: memory_parts(&self.groups, &sample.memory).map(|part| part as f32),
-            swap: sample.memory.swap_used as f32,
-            top: Resource::ALL.map(|resource| culprits(&self.groups, resource)),
-        };
-        push(&mut self.moments, moment);
         push(&mut self.disk, sample.disk.0 + sample.disk.1);
         push(&mut self.network, sample.network.0 + sample.network.1);
         self.history
@@ -376,36 +282,6 @@ mod tests {
             .map(|g| g.total.memory)
             .sum();
         assert_eq!(total, list.iter().map(|p| p.memory).sum::<u64>());
-    }
-
-    #[test]
-    fn moments_remember_apps_that_are_gone() {
-        let sample = |cpu: &[f32]| Sample {
-            processes: cpu
-                .iter()
-                .zip(1..)
-                .map(|(cpu, pid)| Process {
-                    cpu: *cpu,
-                    ..process(pid, pid, 0, &format!("/opt/tool{pid}"))
-                })
-                .collect(),
-            ..Default::default()
-        };
-        let mut model = Model::default();
-        model.update(
-            sample(&[0.1, 0.4, 0.0, 0.2, 0.3, 0.05, 0.06]),
-            &HashMap::new(),
-        );
-        model.update(sample(&[0.1]), &HashMap::new());
-
-        let pids = |moment: &Moment| -> Vec<i32> {
-            let top = &moment.top[Resource::Cpu as usize];
-            top.iter().map(|c| c.key.pid).collect()
-        };
-        assert_eq!(pids(&model.moments[0]), [2, 5, 4, 1, 7]);
-        assert_eq!(pids(&model.moments[1]), [1]);
-        assert_eq!(model.moments[1].id, 1);
-        assert_eq!(model.moments.len(), model.cpu.len());
     }
 
     #[test]

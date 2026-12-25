@@ -25,7 +25,6 @@ use eframe::egui::{
 use history::Usages;
 use icons::Icons;
 use list::List;
-use performance::Timeline;
 use rail::Page;
 use settings::Settings;
 use std::sync::{Arc, Mutex};
@@ -69,7 +68,6 @@ pub struct App {
     machine: Machine,
     page: Page,
     settings: Settings,
-    timeline: Timeline,
     usages: Usages,
     list: List,
     icons: Icons,
@@ -85,7 +83,7 @@ pub fn run() -> eframe::Result {
             // Empty: keeps the bundle's own icon instead of egui's.
             .with_icon(egui::IconData::default())
             .with_inner_size([1120.0, 760.0])
-            .with_min_inner_size([940.0, 600.0])
+            .with_min_inner_size([940.0, 620.0])
             .with_fullsize_content_view(true)
             .with_title_shown(false)
             .with_titlebar_shown(false),
@@ -155,7 +153,6 @@ impl App {
             machine,
             page: settings.start,
             settings,
-            timeline: Timeline::default(),
             usages: Usages::default(),
             list: List::default(),
             icons: Icons::default(),
@@ -179,7 +176,7 @@ impl App {
         rail::title(ui, rect);
     }
 
-    /// Filters, each with the memory its lines add up to, and search.
+    /// Filters, each with its memory, and search.
     fn toolbar(&mut self, ui: &mut Ui, model: &Model) {
         ui.horizontal_centered(|ui| {
             let colors = theme::palette(ui);
@@ -196,9 +193,14 @@ impl App {
                 } else {
                     (colors.ink_2, egui::Color32::TRANSPARENT)
                 };
-                let groups = model.groups.iter();
-                let memory = groups.filter(|g| kind.is_none_or(|k| k == g.kind));
-                let memory: u64 = memory.map(|g| g.total.memory).sum();
+                let memory = match kind {
+                    // The list cannot show shared and compressed memory.
+                    None => model.sample.memory.used(),
+                    Some(kind) => {
+                        let groups = model.groups.iter().filter(|g| g.kind == kind);
+                        groups.map(|g| g.total.memory).sum()
+                    }
+                };
                 let mut text = LayoutJob::default();
                 let mut add = |part: &str, space, ink| {
                     let format = TextFormat::simple(theme::regular(13.0), ink);
@@ -210,7 +212,21 @@ impl App {
                     .selected(active)
                     .corner_radius(8)
                     .fill(fill);
-                if ui.add(button).clicked() {
+                let mut response = ui.add(button);
+                if kind.is_none() {
+                    let m = &model.sample.memory;
+                    response = response.on_hover_text(format!(
+                        "{} {}\n{}\n{} {}\n{} {}",
+                        tr("RAM in use, out of", "RAM utilisée, sur"),
+                        bytes(m.total as f32),
+                        tr("The list, plus:", "La liste, plus :"),
+                        tr("Shared:", "Partagé :"),
+                        bytes(m.shared as f32),
+                        tr("Compressed:", "Compressé :"),
+                        bytes(m.compressed as f32),
+                    ));
+                }
+                if response.clicked() {
                     self.list.filter = kind;
                 }
             }
@@ -489,16 +505,8 @@ impl eframe::App for App {
         let base = Frame::new();
 
         if self.page == Page::Processes {
-            Panel::top("machine")
-                .frame(base.inner_margin(Margin {
-                    left: 20,
-                    right: 20,
-                    top: 18,
-                    bottom: 18,
-                }))
-                .show(ui, |ui| header::show(ui, &model));
             Panel::top("toolbar")
-                .exact_size(44.0)
+                .exact_size(52.0)
                 .frame(base.inner_margin(Margin {
                     left: 12,
                     right: 20,
@@ -537,9 +545,10 @@ impl eframe::App for App {
                     ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
                     self.list.show(ui, &model, &mut self.icons)
                 }
-                Page::Performance => self
-                    .timeline
-                    .show(ui, &model, &self.machine, &mut self.icons),
+                Page::Performance => {
+                    performance::show(ui, &model, &self.machine);
+                    None
+                }
                 Page::History => {
                     if self.usages.show(ui, &model.history, &mut self.icons) {
                         model.history.clear(now());

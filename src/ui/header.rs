@@ -1,21 +1,16 @@
 //! Where the unified memory is.
 
 use super::paint::breakdown;
-use super::theme::{Palette, palette, regular, semibold};
+use super::theme::{Palette, regular, semibold};
 use crate::model::{Model, memory_parts};
 use crate::sys::host::Pressure;
 use crate::text::{bytes, rate, tr};
 use eframe::egui::{Align2, Rect, Sense, Ui, pos2, vec2};
 
-const HEIGHT: f32 = 176.0;
+pub const HEIGHT: f32 = 176.0;
 
-pub fn show(ui: &mut Ui, model: &Model) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
-    let colors = palette(ui);
-    show_memory(ui, rect, model, &colors);
-}
-
-fn show_memory(ui: &mut Ui, rect: Rect, model: &Model, colors: &Palette) {
+/// Fills the width of `rect`, over `HEIGHT`.
+pub fn show(ui: &mut Ui, rect: Rect, model: &Model, colors: &Palette) {
     let m = &model.sample.memory;
     let used = bytes(m.used() as f32);
     let p = ui.painter();
@@ -61,8 +56,8 @@ fn show_memory(ui: &mut Ui, rect: Rect, model: &Model, colors: &Palette) {
             colors.critical,
             tr("Memory is full", "Mémoire saturée"),
             tr(
-                "Your Mac slows down. Close the largest apps below.",
-                "Ton Mac ralentit. Ferme les plus grosses apps ci-dessous.",
+                "Your Mac slows down. Close the largest apps on the Processes page.",
+                "Ton Mac ralentit. Ferme les plus grosses apps dans la page Processus.",
             ),
         ),
     };

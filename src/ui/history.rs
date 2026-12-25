@@ -15,8 +15,7 @@ const ROW: f32 = 38.0;
 const HEAD: f32 = 122.0;
 /// Where the writes come from.
 const SOURCES: f32 = 78.0;
-const COLUMN: f32 = 250.0;
-const VALUE: f32 = 80.0;
+const COLUMN: f32 = 210.0;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Measure {
@@ -105,10 +104,6 @@ impl Usages {
             );
             return clear;
         }
-        let largest = Measure::ALL.map(|m| {
-            let values = summary.apps.iter().map(|(_, u)| m.of(u));
-            values.max().unwrap_or(0).max(1)
-        });
         ui.scope_builder(eframe::egui::UiBuilder::new().max_rect(rows), |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ScrollArea::vertical()
@@ -116,7 +111,7 @@ impl Usages {
                 .id_salt("history")
                 .show_rows(ui, ROW, summary.apps.len(), |ui, range| {
                     for (name, usage) in &summary.apps[range] {
-                        show_row(ui, name, usage, largest, icons, &colors);
+                        show_row(ui, name, usage, icons, &colors);
                     }
                 });
         });
@@ -328,14 +323,7 @@ fn cell(rect: Rect, index: usize) -> Rect {
     rect.with_min_x(right - COLUMN + 24.0).with_max_x(right)
 }
 
-fn show_row(
-    ui: &mut Ui,
-    name: &str,
-    usage: &Usage,
-    largest: [u64; 2],
-    icons: &mut Icons,
-    colors: &Palette,
-) {
+fn show_row(ui: &mut Ui, name: &str, usage: &Usage, icons: &mut Icons, colors: &Palette) {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
     let values = Measure::ALL.map(|m| m.of(usage));
     response.widget_info(|| {
@@ -353,21 +341,11 @@ fn show_row(
     let p = ui.painter();
     let room = cell(rect, 0).left() - left - 16.0;
     text_in(p, pos2(left, y), room, name, regular(13.0), colors.ink);
-    for (index, measure) in Measure::ALL.into_iter().enumerate() {
+    for (index, value) in values.into_iter().enumerate() {
         let cell = cell(rect, index);
-        let track = Rect::from_min_max(
-            pos2(cell.left(), y - 2.5),
-            pos2(cell.right() - VALUE, y + 2.5),
-        );
-        p.rect_filled(track, 2.5, colors.free);
-        let value = values[index];
         let (text, ink) = if value < 1000 {
             ("0".to_owned(), colors.ink_3)
         } else {
-            let share = value as f32 / largest[index] as f32;
-            let width = (share * track.width()).max(3.0);
-            let filled = track.with_max_x(track.left() + width);
-            p.rect_filled(filled, 2.5, measure.color(colors));
             (volume(value), colors.ink)
         };
         right_text(p, cell.right(), y, &text, semibold(13.0), ink);

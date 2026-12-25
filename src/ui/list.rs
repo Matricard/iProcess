@@ -18,7 +18,7 @@ const CLOSE: f32 = 34.0;
 const MARGIN: f32 = 20.0;
 /// Columns after the name: which one, and how wide.
 const COLUMNS: [(Column, f32); 5] = [
-    (Column::Memory, 168.0),
+    (Column::Memory, 124.0),
     (Column::Packed, 92.0),
     (Column::Cpu, 72.0),
     (Column::Gpu, 72.0),
@@ -132,7 +132,7 @@ impl List {
             .id_salt("rows")
             .show_rows(ui, ROW, rows.len(), |ui, range| {
                 for row in &rows[range] {
-                    if let Some(method) = self.show_row(ui, row, model, icons) {
+                    if let Some(method) = self.show_row(ui, row, icons) {
                         close = Some((row.item, method));
                     }
                 }
@@ -286,13 +286,7 @@ impl List {
     }
 
     /// Returns how to close the row's item, when asked to.
-    fn show_row(
-        &mut self,
-        ui: &mut Ui,
-        row: &Row,
-        model: &Model,
-        icons: &mut Icons,
-    ) -> Option<Method> {
+    fn show_row(&mut self, ui: &mut Ui, row: &Row, icons: &mut Icons) -> Option<Method> {
         let colors = palette(ui);
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
         let id = egui::Id::unique(("row", row.item));
@@ -378,23 +372,13 @@ impl List {
             colors.ink_3,
         );
 
-        // Memory: bar relative to the largest app, then the number.
-        let cell = cells[0];
-        let track = Rect::from_min_size(pos2(cell.left() + 16.0, y - 3.0), vec2(72.0, 6.0));
-        let share = process.memory as f32 / model.largest.max(1) as f32;
-        p.rect_filled(track, 3.0, colors.free);
-        let fill = track.with_max_x(track.left() + (track.width() * share.min(1.0)).max(2.0));
-        p.rect_filled(
-            fill,
-            if fill.width() < 6.0 { 1.0 } else { 3.0 },
-            colors.blue,
-        );
         let font = if row.child {
             regular(13.0)
         } else {
             semibold(13.0)
         };
-        right_text(p, cell.right(), y, &bytes(process.memory as f32), font, ink);
+        let memory = bytes(process.memory as f32);
+        right_text(p, cells[0].right(), y, &memory, font, ink);
 
         // Whatever would round to nothing is a plain, quieter 0.
         let values = [
